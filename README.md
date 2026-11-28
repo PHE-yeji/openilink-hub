@@ -51,9 +51,11 @@ docker run -d -p 9800:9800 ghcr.io/openilink/openilink-hub:latest     # GHCR
 > 默认用 SQLite，不用装数据库，不用配任何东西。想用 PostgreSQL？设个 `DATABASE_URL` 就行。
 
 <a id="windows"></a>
-> **Windows 用户**：原生 Windows 不支持，请用以下任一方式：
-> - **Docker（推荐）**：`docker run -d -p 9800:9800 openilink/openilink-hub:latest`
-> - **WSL2**：在 WSL 的 Ubuntu/Debian 里按上面的 Linux 方式跑
+> **Windows amd64 用户**：使用原生 Windows ZIP，解压后在 PowerShell 中运行：
+> `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start.ps1`
+>
+> 打开 `http://localhost:9800`。默认仅监听本机，数据与密钥保存在用户数据目录，更新程序时请保留。
+> 源码构建、数据迁移与服务配置见 [Windows 使用说明](docs/windows.md)。
 
 ---
 
@@ -152,7 +154,7 @@ GitHub 上有不少 iLink 相关的开源项目，但大多是底层 SDK 或 Age
 - **App** — 已安装的 App 自动接收匹配的消息，通过 WebSocket 或 Webhook 投递
 - **WebSocket** — 毫秒级实时推送
 - **Webhook** — HTTP 回调，对接任意服务
-- **AI 自动回复** — 接入 OpenAI 兼容 API，Bot 自动对话
+- **AI 自动回复** — 接入 OpenAI 兼容 API，Bot 自动对话。历史按 Bot 和发送者隔离，当前消息只附加一次；每次新请求会在独立的 system 消息中注入当前 UTC 日期与时间（不受服务器本地时区影响），保留自定义系统提示词；同一请求的工具调用续轮复用该时间。
 
 **消息追踪** · 每条消息从收到到投递的完整链路，哪一步耗时多少一目了然，出问题快速定位。
 

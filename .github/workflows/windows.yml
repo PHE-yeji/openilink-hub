@@ -1,0 +1,136 @@
+name: Native Windows
+
+on:
+  pull_request:
+  push:
+    branches: ["codex/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 35
+    env:
+      CGO_ENABLED: "1"
+      GOWORK: "off"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417
+        with:
+          go-version-file: go.mod
+      - uses: pnpm/action-setup@a8198c4bff370c8506180b035930dea56dbd5288
+        with:
+          version: 10.32.1
+      - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: Select native MinGW compiler
+        shell: pwsh
+        run: |
+          $compiler = 'C:\msys64\mingw64\bin\gcc.exe'
+          if (-not (Test-Path -LiteralPath $compiler)) {
+            $compiler = (Get-Command gcc -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+          }
+          "CC=$compiler" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Split-Path -Parent $compiler | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Build native EXE from checked-in dependencies
+        shell: powershell
+        run: ./scripts/windows/build.ps1 -OutputPath "$env:RUNNER_TEMP\windows-package\oih.exe"
+      - name: Verify PowerShell entry points on Windows PowerShell 5.1
+        shell: powershell
+        run: ./scripts/windows/test.ps1 -ExePath "$env:RUNNER_TEMP\windows-package\oih.exe"
+      - name: Verify actual console control-event shutdown
+        shell: pwsh
+        run: |
+          $env:OIH_CONSOLE_TEST_EXE = "$env:RUNNER_TEMP\windows-package\oih.exe"
+          go test . -run '^TestWindowsConsoleShutdown$' -count=1 -timeout=1m -json > windows-console.jsonl
+          if ($LASTEXITCODE -ne 0) { Get-Content windows-console.jsonl; exit $LASTEXITCODE }
+          $events = Get-Content windows-console.jsonl | ConvertFrom-Json
+          if (-not ($events | Where-Object { $_.Action -eq 'pass' -and $_.Test -eq 'TestWindowsConsoleShutdown' })) {
+            throw 'Compiled console control-event shutdown did not PASS.'
+          }
+      - name: Verify actual Windows service lifecycle
+        shell: pwsh
+        run: |
+          $env:OIH_TEST_SCM = '1'
+          $env:OIH_SCM_TEST_EXE = "$env:RUNNER_TEMP\windows-package\oih.exe"
+          go test ./internal/daemon -run '^TestWindowsSCMRoundtrip$' -count=1 -timeout=3m -json > windows-service.jsonl
+          if ($LASTEXITCODE -ne 0) { Get-Content windows-service.jsonl; exit $LASTEXITCODE }
+          $events = Get-Content windows-service.jsonl | ConvertFrom-Json
+          if (-not ($events | Where-Object { $_.Action -eq 'pass' -and $_.Test -eq 'TestWindowsSCMRoundtrip' })) {
+            throw 'Native SCM roundtrip did not PASS; a skipped service test is insufficient.'
+          }
+      - name: Test all application packages
+        shell: pwsh
+        run: |
+          go test -p 1 ./internal/... ./cmd/... -count=1 -timeout=10m -json > windows-packages.jsonl
+          if ($LASTEXITCODE -ne 0) { Get-Content windows-packages.jsonl -Tail 100; exit $LASTEXITCODE }
+      - name: Verify SQLite and local media integration without external services
+        shell: pwsh
+        run: |
+          $names = @('TestIntegrationFixtureDefaultsToSQLite','TestRegisterAndLogin','TestAppEventDelivery_HTTPAndWebSocket','TestLocalMediaStorageAndProxy')
+          $pattern = '^(' + ($names -join '|') + ')$'
+          go test -p 1 . -run $pattern -count=1 -timeout=5m -json > windows-regressions.jsonl
+          if ($LASTEXITCODE -ne 0) { Get-Content windows-regressions.jsonl -Tail 100; exit $LASTEXITCODE }
+          $events = Get-Content windows-regressions.jsonl | ConvertFrom-Json
+          foreach ($name in $names) {
+            if (-not ($events | Where-Object { $_.Action -eq 'pass' -and $_.Test -eq $name })) {
+              throw "Required native test did not PASS (skips rejected): $name"
+            }
+          }
+      - name: Vet
+        shell: pwsh
+        run: go vet ./...
+      - name: Race-check application packages
+        shell: pwsh
+        run: go test -race -p 1 ./internal/... -count=1 -timeout=10m
+      - name: Exercise compiled package on clean runtime PATH
+        shell: powershell
+        run: ./scripts/windows/smoke.ps1 -ExePath "$env:RUNNER_TEMP\windows-package\oih.exe" -WorkRoot $env:RUNNER_TEMP
+      - name: Package Windows distribution
+        shell: powershell
+        run: ./scripts/windows/package.ps1 -ExePath "$env:RUNNER_TEMP\windows-package\oih.exe" -OutputPath "$env:RUNNER_TEMP\openilink-hub_windows_amd64.zip"
+      - name: Audit complete legacy integration suite
+        id: legacy
+        continue-on-error: true
+        shell: pwsh
+        run: go test -p 1 . -count=1 -timeout=10m -json > windows-legacy.jsonl
+      - name: Report legacy audit
+        if: always()
+        shell: pwsh
+        env:
+          LEGACY_OUTCOME: ${{ steps.legacy.outcome }}
+        run: |
+          if (Test-Path windows-legacy.jsonl) {
+            $events = Get-Content windows-legacy.jsonl | ConvertFrom-Json
+            $failed = @($events | Where-Object { $_.Action -eq 'fail' -and $_.Test } | Select-Object -ExpandProperty Test -Unique)
+            $skipped = @($events | Where-Object { $_.Action -eq 'skip' -and $_.Test } | Select-Object -ExpandProperty Test -Unique)
+            $packages = @($events | Where-Object { $_.Action -eq 'fail' -and -not $_.Test } | Select-Object -ExpandProperty Package -Unique)
+            $completed = @($events | Where-Object { $_.Test -and $_.Action -in @('pass','fail','skip') })
+            "### Legacy audit (nonblocking)`n`nOutcome: $env:LEGACY_OUTCOME. Failed tests: $($failed.Count); skipped tests: $($skipped.Count); failed packages: $($packages.Count). This is separate from mandatory native checks.`n" >> $env:GITHUB_STEP_SUMMARY
+            $failed | ForEach-Object { "- Failed: ``$_``" >> $env:GITHUB_STEP_SUMMARY }
+            $skipped | ForEach-Object { "- Skipped: ``$_``" >> $env:GITHUB_STEP_SUMMARY }
+            $packages | ForEach-Object { "- Failed package: ``$_``" >> $env:GITHUB_STEP_SUMMARY }
+            if ($completed.Count -eq 0) { 'No individual tests completed; no full-suite pass is claimed.' >> $env:GITHUB_STEP_SUMMARY }
+          } else {
+            'Legacy audit did not run; no full-suite pass is claimed.' >> $env:GITHUB_STEP_SUMMARY
+          }
+      - name: Upload Windows package and test evidence
+        if: always()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: native-windows
+          path: |
+            ${{ runner.temp }}/openilink-hub_windows_amd64.zip
+            ${{ runner.temp }}/scripts-smoke-*.log
+            windows-*.jsonl
+          if-no-files-found: warn

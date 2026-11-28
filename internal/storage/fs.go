@@ -32,10 +32,11 @@ func NewFS(root, publicURL string) (*FSStore, error) {
 
 // safePath resolves a key to an absolute path and ensures it stays under root.
 func (f *FSStore) safePath(key string) (string, error) {
-	// Reject absolute paths and clean the key first
+	// IsLocal also rejects Windows drive-relative paths, alternate streams and
+	// reserved device names. Check before joining: Join can hide a rooted key.
 	clean := filepath.FromSlash(key)
-	if strings.HasPrefix(key, "/") || strings.HasPrefix(key, `\`) || filepath.IsAbs(clean) || filepath.VolumeName(clean) != "" {
-		return "", errors.New("storage: absolute path rejected")
+	if strings.HasPrefix(key, "/") || strings.HasPrefix(key, `\`) || !filepath.IsLocal(clean) || !validPlatformKey(clean) {
+		return "", errors.New("storage: non-local path rejected")
 	}
 	p := filepath.Clean(filepath.Join(f.root, clean))
 	if !strings.HasPrefix(p, f.root+string(os.PathSeparator)) {
