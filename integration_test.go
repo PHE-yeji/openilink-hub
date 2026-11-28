@@ -2761,6 +2761,7 @@ func TestAIToolImageReply(t *testing.T) {
 		})
 	}))
 	defer appSrv.Close()
+	t.Setenv("APP_ALLOWED_PRIVATE_HOSTS", strings.TrimPrefix(appSrv.URL, "http://"))
 
 	// --- Mock LLM server ---
 	var llmCallCount atomic.Int32
@@ -2964,9 +2965,6 @@ func TestAIToolImageReply(t *testing.T) {
 //     messages arrive over the WebSocket AND the webhook is also called,
 //     confirming the channels are independent.
 func TestAppEventDelivery_HTTPAndWebSocket(t *testing.T) {
-	env := setup(t)
-	defer env.close()
-
 	// --- Webhook receiver ---
 	var webhookCalls atomic.Int32
 	var webhookMu sync.Mutex
@@ -2981,6 +2979,9 @@ func TestAppEventDelivery_HTTPAndWebSocket(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer hookSrv.Close()
+	t.Setenv("APP_ALLOWED_PRIVATE_HOSTS", strings.TrimPrefix(hookSrv.URL, "http://"))
+	env := setup(t)
+	defer env.close()
 
 	// --- Create user, bot, app, installation ---
 	env.register("appdeliveryuser", "password123")

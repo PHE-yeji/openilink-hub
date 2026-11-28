@@ -22,6 +22,7 @@ import (
 	"github.com/openilink/openilink-hub/internal/builtin"
 	"github.com/openilink/openilink-hub/internal/config"
 	"github.com/openilink/openilink-hub/internal/daemon"
+	"github.com/openilink/openilink-hub/internal/outbound"
 	"github.com/openilink/openilink-hub/internal/push"
 	"github.com/openilink/openilink-hub/internal/registry"
 	"github.com/openilink/openilink-hub/internal/relay"
@@ -103,6 +104,9 @@ func runMain() error {
 // run owns the application lifetime for both console and SCM operation. All
 // cleanup is synchronous; callers receive startup, serve, and shutdown errors.
 func run(parent context.Context, cfg *config.Config) (result error) {
+	if err := outbound.ValidateEnvironment(); err != nil {
+		return fmt.Errorf("invalid App outbound configuration: %w", err)
+	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	if err := config.EnsureDatabaseDir(cfg.DBPath); err != nil {

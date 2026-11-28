@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/openilink/openilink-hub/internal/outbound"
+
 	"github.com/openilink/openilink-hub/internal/auth"
 	"github.com/openilink/openilink-hub/internal/store"
 )
@@ -174,7 +176,8 @@ func (s *Server) handleVerifyURL(w http.ResponseWriter, r *http.Request) {
 		"challenge": challenge,
 	})
 
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := outbound.NewClient(5 * time.Second)
+	defer client.CloseIdleConnections()
 	resp, err := client.Post(app.WebhookURL, "application/json", bytes.NewReader(payload))
 	if err != nil {
 		slog.Error("verify-url: request failed", "app", app.ID, "url", app.WebhookURL, "err", err)
@@ -343,7 +346,8 @@ func (s *Server) notifyAppInstalled(app *store.App, inst *store.AppInstallation)
 	})
 
 	slog.Info("notify: POST to oauth_redirect_url", "inst", inst.ID, "url", app.OAuthRedirectURL)
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := outbound.NewClient(10 * time.Second)
+	defer client.CloseIdleConnections()
 	resp, err := client.Post(app.OAuthRedirectURL, "application/json", bytes.NewReader(payload))
 	if err != nil {
 		slog.Error("notify: request failed", "inst", inst.ID, "url", app.OAuthRedirectURL, "err", err)
@@ -351,7 +355,7 @@ func (s *Server) notifyAppInstalled(app *store.App, inst *store.AppInstallation)
 	}
 	defer resp.Body.Close()
 
-	body, _ := io.ReadAll(resp.Body)
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	slog.Info("notify: response", "inst", inst.ID, "status", resp.StatusCode, "body", string(body))
 
 	if resp.StatusCode != http.StatusOK {
@@ -486,7 +490,8 @@ func (s *Server) autoVerifyURL(appID, webhookURL string) {
 	})
 
 	slog.Info("auto-verify: POST challenge", "app", appID, "url", webhookURL)
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := outbound.NewClient(5 * time.Second)
+	defer client.CloseIdleConnections()
 	resp, err := client.Post(webhookURL, "application/json", bytes.NewReader(payload))
 	if err != nil {
 		slog.Error("auto-verify: request failed", "app", appID, "url", webhookURL, "err", err)
@@ -494,7 +499,7 @@ func (s *Server) autoVerifyURL(appID, webhookURL string) {
 	}
 	defer resp.Body.Close()
 
-	body, _ := io.ReadAll(resp.Body)
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	slog.Info("auto-verify: response", "app", appID, "status", resp.StatusCode, "body", string(body))
 
 	if resp.StatusCode != http.StatusOK {

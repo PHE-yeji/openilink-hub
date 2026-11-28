@@ -16,6 +16,7 @@ import (
 
 	appdelivery "github.com/openilink/openilink-hub/internal/app"
 	"github.com/openilink/openilink-hub/internal/builtin"
+	"github.com/openilink/openilink-hub/internal/outbound"
 	"github.com/openilink/openilink-hub/internal/provider"
 	"github.com/openilink/openilink-hub/internal/relay"
 	"github.com/openilink/openilink-hub/internal/store"
@@ -336,12 +337,18 @@ func (m *Manager) sendAppMedia(ctx context.Context, inst *Instance, to, contextT
 			slog.Error("app media download: bad url", "url", result.ReplyURL, "err", err)
 			return ""
 		}
-		resp, err := http.DefaultClient.Do(req)
+		client := outbound.NewClient(8 * time.Second)
+		defer client.CloseIdleConnections()
+		resp, err := client.Do(req)
 		if err != nil {
 			slog.Error("app media download failed", "url", result.ReplyURL, "err", err)
 			return ""
 		}
 		defer resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			slog.Error("app media download returned non-success", "status", resp.StatusCode)
+			return ""
+		}
 
 		data, err = io.ReadAll(io.LimitReader(resp.Body, 20*1024*1024)) // 20MB max
 		if err != nil {
@@ -542,4 +549,3 @@ func resolveItemMedia(item *relay.MessageItem, baseURL, botDBID string) {
 	m.AESKey = ""
 	item.Media = &m
 }
-

@@ -402,6 +402,7 @@ go build -o oih .
 | `SECRET` | `change-me-in-production` | 服务端密钥，**生产必须改** |
 | `REGISTRY_URL` | — | 远程 App Registry 地址 |
 | `REGISTRY_ENABLED` | `true` | 是否启用远程 Registry |
+| `APP_ALLOWED_PRIVATE_HOSTS` | 空（禁止私网） | App 安装通知、URL 验证、事件 Webhook、内置 Bridge 事件转发与 App 回复媒体下载可访问的可信私网端点，逗号分隔的精确 `host:port`，如 `app.internal:8080,[::1]:9000`；仅运维环境变量可配置 |
 | `GITHUB_CLIENT_ID` | — | GitHub OAuth |
 | `GITHUB_CLIENT_SECRET` | — | GitHub OAuth |
 | `LINUXDO_CLIENT_ID` | — | LinuxDo OAuth |
@@ -411,6 +412,8 @@ go build -o oih .
 | `STORAGE_SECRET_KEY` | — | 存储密钥 |
 | `STORAGE_BUCKET` | — | 存储桶 |
 | `STORAGE_PUBLIC_URL` | — | 存储公开 URL |
+
+App 的上述出站 HTTP 请求默认仅允许公网地址；在实际连接时检查 DNS 的全部结果，并连接已检查的 IP。请求不使用 `HTTP_PROXY` / `HTTPS_PROXY`，不接受 URL 用户凭据，不跟随重定向。App 端点应直接返回响应，不能依赖 3xx 跳转。Docker 等私网部署须由运维在 `APP_ALLOWED_PRIVATE_HOSTS` 中逐一填写可信主机与端口（HTTP 默认端口 80、HTTPS 默认端口 443）；主机名不区分大小写，IPv6 须使用方括号。不支持通配符、单独主机名或全局放行；配置格式错误会阻止启动。App 成员配置无法放行私网。此策略仅覆盖上述 App 请求路径。
 
 <details>
 <summary><b>配置 OAuth 登录</b></summary>
