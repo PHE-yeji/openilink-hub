@@ -495,7 +495,19 @@ func TestOAuthProviders(t *testing.T) {
 	code, result := env.get("/api/auth/oauth/providers")
 	assertCode(t, "GET providers", code, 200)
 	// No providers configured → empty list
-	providers := result["providers"].([]any)
+	raw, exists := result["providers"]
+	if !exists {
+		t.Fatalf("missing providers field: %#v", result)
+	}
+	// An unconfigured provider slice is encoded as JSON null.
+	var providers []any
+	if raw != nil {
+		var ok bool
+		providers, ok = raw.([]any)
+		if !ok {
+			t.Fatalf("providers = %#v, want array or null", raw)
+		}
+	}
 	if len(providers) != 0 {
 		t.Errorf("expected 0 providers, got %d", len(providers))
 	}
@@ -1052,7 +1064,11 @@ func TestAdminOAuthConfig(t *testing.T) {
 	pList := providers["providers"].([]any)
 	found := false
 	for _, p := range pList {
-		if p == "github" {
+		info, ok := p.(map[string]any)
+		if !ok {
+			t.Fatalf("provider = %#v, want provider object", p)
+		}
+		if info["name"] == "github" && info["type"] == "oauth" {
 			found = true
 		}
 	}
