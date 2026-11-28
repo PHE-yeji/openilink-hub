@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/openilink/openilink-hub/internal/app"
+	"github.com/openilink/openilink-hub/internal/outbound"
 	"github.com/openilink/openilink-hub/internal/store"
 )
 
@@ -71,7 +72,8 @@ func (h *Handler) HandleEvent(inst *store.AppInstallation, event *app.Event) err
 	req.Header.Set("X-Signature", signature)
 	req.Header.Set("X-Trace-Id", event.TraceID)
 
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := outbound.NewClient(5 * time.Second)
+	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	if err != nil {
 		slog.Error("bridge: forward failed", "inst", inst.ID, "url", cfg.ForwardURL, "err", err)
@@ -80,7 +82,7 @@ func (h *Handler) HandleEvent(inst *store.AppInstallation, event *app.Event) err
 	defer resp.Body.Close()
 	io.ReadAll(io.LimitReader(resp.Body, 1024)) // drain
 
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		slog.Error("bridge: forward error", "inst", inst.ID, "url", cfg.ForwardURL, "status", resp.StatusCode)
 		return fmt.Errorf("forward returned %d", resp.StatusCode)
 	}

@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -37,26 +36,66 @@ import (
 func testDB(t *testing.T) *postgres.DB {
 	t.Helper()
 	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
+	configured := dsn != ""
+	if !configured {
 		dsn = "postgres://openilink:openilink@localhost:15432/openilink_test?sslmode=disable"
 	}
-	// Pre-connect to reset schema if migrations were consolidated
-	preDB, err := sql.Open("pgx", dsn)
-	if err != nil {
-		t.Skipf("skip: database unavailable: %v", err)
-	}
-	// Drop goose version table and legacy tables so migrations re-run from scratch
-	preDB.Exec("DROP TABLE IF EXISTS goose_db_version, schema_version, plugin_installs, plugin_versions, plugins CASCADE")
-	preDB.Close()
-
+	// Keep the migration ledger: deleting it while retaining tables makes the
+	// next fixture replay migrations against an already migrated schema.
 	db, err := postgres.Open(dsn)
 	if err != nil {
-		t.Skipf("skip: database unavailable: %v", err)
+		if !configured && strings.HasPrefix(err.Error(), "ping database:") {
+			t.Skipf("skip: database unavailable: %v", err)
+		}
+		t.Fatalf("open test database: %v", err)
 	}
-	for _, table := range []string{"app_event_logs", "app_api_logs", "app_installations", "apps", "plugin_installs", "plugin_versions", "plugins", "webhook_logs", "messages", "channels", "bots", "oauth_accounts", "sessions", "credentials", "users", "system_config"} {
-		db.Exec("DELETE FROM " + table)
+	// Clear data, including independent tables, without resetting migrations.
+	if _, err := db.Exec(`TRUNCATE
+        app_event_logs, app_api_logs, app_oauth_codes, app_installations, apps,
+        plugin_installs, plugin_versions, plugins, webhook_logs, messages,
+        channels, bots, oauth_accounts, sessions, credentials, users,
+        system_config, trace_spans, registries
+        RESTART IDENTITY CASCADE`); err != nil {
+		db.Close()
+		t.Fatalf("reset test database: %v", err)
 	}
 	return db
+}
+
+// Reopening the fixture must clear rows without replaying applied migrations.
+func TestDatabaseFixturePreservesMigrations(t *testing.T) {
+	if os.Getenv("TEST_DATABASE_URL") == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	for i := 0; i < 2; i++ {
+		opened := false
+		t.Run(fmt.Sprintf("open_%d", i), func(t *testing.T) {
+			db := testDB(t)
+			opened = true
+			defer db.Close()
+			for _, table := range []string{"users", "trace_spans", "system_config"} {
+				var count int
+				if err := db.QueryRow("SELECT COUNT(*) FROM " + table).Scan(&count); err != nil {
+					t.Fatal(err)
+				}
+				if count != 0 {
+					t.Errorf("%s has %d rows after fixture reset", table, count)
+				}
+			}
+			if _, err := db.CreateUser("fixture_user", "Fixture User"); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.SetConfig("fixture", "value"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec("INSERT INTO trace_spans (trace_id, span_id, name, start_time) VALUES ('fixture_trace', 'fixture_span', 'fixture', 0)"); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if !opened {
+			t.Fatal("configured database fixture silently skipped instead of opening")
+		}
+	}
 }
 
 type testEnv struct {
@@ -340,7 +379,7 @@ func TestRegisterAndLogin(t *testing.T) {
 	defer env.close()
 
 	// First user → admin
-	env.register("admin", "password123")
+	env.register("fixtureadmin", "password123")
 	code, me := env.get("/api/me")
 	assertCode(t, "GET /me", code, 200)
 	if me["role"] != "superadmin" {
@@ -353,13 +392,13 @@ func TestRegisterAndLogin(t *testing.T) {
 	assertCode(t, "after logout", code, 401)
 
 	// Login
-	env.login("admin", "password123")
+	env.login("fixtureadmin", "password123")
 	code, _ = env.get("/api/me")
 	assertCode(t, "after login", code, 200)
 
 	// Wrong password
 	env.post("/api/auth/logout", nil)
-	code, _ = env.postCode("/api/auth/login", map[string]string{"username": "admin", "password": "wrong"})
+	code, _ = env.postCode("/api/auth/login", map[string]string{"username": "fixtureadmin", "password": "wrong"})
 	assertCode(t, "wrong password", code, 401)
 
 	// Second user → member
@@ -911,7 +950,7 @@ func TestAdminUserManagement(t *testing.T) {
 	env := setup(t)
 	defer env.close()
 
-	env.register("admin", "password123") // first user = admin
+	env.register("fixtureadmin", "password123") // first user = admin
 	adminID := env.userID()
 
 	// Create user via admin API
@@ -961,7 +1000,7 @@ func TestAdminRequiresAdminRole(t *testing.T) {
 	env := setup(t)
 	defer env.close()
 
-	env.register("admin", "password123")
+	env.register("fixtureadmin", "password123")
 	env.post("/api/auth/logout", nil)
 	env.register("member", "password123")
 
@@ -979,7 +1018,7 @@ func TestAdminOAuthConfig(t *testing.T) {
 	env := setup(t)
 	defer env.close()
 
-	env.register("admin", "password123")
+	env.register("fixtureadmin", "password123")
 
 	// Get config (empty)
 	code, config := env.get("/api/admin/config/oauth")
@@ -1034,7 +1073,7 @@ func TestAdminOAuthConfigRequiresAdmin(t *testing.T) {
 	env := setup(t)
 	defer env.close()
 
-	env.register("admin", "password123")
+	env.register("fixtureadmin", "password123")
 	env.post("/api/auth/logout", nil)
 	env.register("member", "password123")
 
@@ -2669,6 +2708,7 @@ func TestAIToolImageReply(t *testing.T) {
 		})
 	}))
 	defer appSrv.Close()
+	t.Setenv("APP_ALLOWED_PRIVATE_HOSTS", strings.TrimPrefix(appSrv.URL, "http://"))
 
 	// --- Mock LLM server ---
 	var llmCallCount atomic.Int32
@@ -2872,9 +2912,6 @@ func TestAIToolImageReply(t *testing.T) {
 //     messages arrive over the WebSocket AND the webhook is also called,
 //     confirming the channels are independent.
 func TestAppEventDelivery_HTTPAndWebSocket(t *testing.T) {
-	env := setup(t)
-	defer env.close()
-
 	// --- Webhook receiver ---
 	var webhookCalls atomic.Int32
 	var webhookMu sync.Mutex
@@ -2889,6 +2926,9 @@ func TestAppEventDelivery_HTTPAndWebSocket(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer hookSrv.Close()
+	t.Setenv("APP_ALLOWED_PRIVATE_HOSTS", strings.TrimPrefix(hookSrv.URL, "http://"))
+	env := setup(t)
+	defer env.close()
 
 	// --- Create user, bot, app, installation ---
 	env.register("appdeliveryuser", "password123")

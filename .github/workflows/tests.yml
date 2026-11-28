@@ -1,0 +1,132 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: ["codex/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: openilink
+          POSTGRES_PASSWORD: openilink
+          POSTGRES_DB: openilink_test
+        ports:
+          - 15432:5432
+        options: >-
+          --health-cmd "pg_isready -U openilink -d openilink_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgres://openilink:openilink@localhost:15432/openilink_test?sslmode=disable
+      CGO_ENABLED: "1"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: pnpm/action-setup@a8198c4bff370c8506180b035930dea56dbd5288 # v5
+        with:
+          version: 10.32.1
+      - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: Build embedded frontend
+        working-directory: web
+        run: pnpm install --frozen-lockfile --ignore-scripts && pnpm run build
+      - name: Start S3 test dependency
+        run: |
+          curl --fail --location --retry 3 \
+            https://github.com/minio/minio/releases/download/RELEASE.2025-09-07T16-13-09Z/minio.linux-amd64.RELEASE.2025-09-07T16-13-09Z \
+            --output "$RUNNER_TEMP/minio"
+          echo "7c5bd8512c6e966455b1d198209358b2d191c77a83ab377c4073281065fb855f  $RUNNER_TEMP/minio" | sha256sum --check
+          chmod +x "$RUNNER_TEMP/minio"
+          MINIO_ROOT_USER=openilink MINIO_ROOT_PASSWORD=openilink \
+            "$RUNNER_TEMP/minio" server "$RUNNER_TEMP/minio-data" \
+            --address 127.0.0.1:19000 --console-address 127.0.0.1:19001 \
+            > "$RUNNER_TEMP/minio.log" 2>&1 &
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:19000/minio/health/live; then exit 0; fi
+            sleep 2
+          done
+          cat "$RUNNER_TEMP/minio.log"
+          exit 1
+      - name: Test packages with PostgreSQL
+        run: go test -p 1 ./internal/... ./cmd/... -count=1 -timeout=10m
+      - name: Verify integration regressions with PostgreSQL and S3
+        run: |
+          go test -p 1 . -run '^(TestDatabaseFixturePreservesMigrations|TestRegisterAndLogin|TestBotAIReceivesPriorConversationHistory|TestAppEventDelivery_HTTPAndWebSocket|TestMediaStorageAndProxy)$' -count=1 -timeout=5m -json | tee regression-results.jsonl
+          python3 - <<'PY'
+          import json, pathlib
+          events = [json.loads(line) for line in pathlib.Path("regression-results.jsonl").read_text().splitlines() if line.startswith("{")]
+          required = {"TestDatabaseFixturePreservesMigrations", "TestRegisterAndLogin", "TestAppEventDelivery_HTTPAndWebSocket", "TestMediaStorageAndProxy"}
+          if "func TestBotAIReceivesPriorConversationHistory(" in pathlib.Path("integration_test.go").read_text():
+              required.add("TestBotAIReceivesPriorConversationHistory")
+          passed = {event.get("Test") for event in events if event.get("Action") == "pass"}
+          missing = sorted(required - passed)
+          if missing:
+              raise SystemExit("Required integration tests did not PASS (skip is not accepted): " + ", ".join(missing))
+          PY
+      - name: Vet
+        run: go vet ./...
+      - name: Race-check packages
+        run: go test -race -p 1 ./internal/... -count=1 -timeout=10m
+      - name: Audit legacy integration suite
+        id: legacy
+        continue-on-error: true
+        run: go test -p 1 . -count=1 -timeout=10m -json > legacy-integration.jsonl
+      - name: Report legacy audit separately
+        if: always()
+        env:
+          LEGACY_OUTCOME: ${{ steps.legacy.outcome }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+          log = pathlib.Path("legacy-integration.jsonl")
+          events = []
+          if log.exists():
+              for line in log.read_text(errors="replace").splitlines():
+                  try:
+                      events.append(json.loads(line))
+                  except json.JSONDecodeError:
+                      pass
+          failed = sorted({event["Test"] for event in events if event.get("Action") == "fail" and "Test" in event})
+          skipped = sorted({event["Test"] for event in events if event.get("Action") == "skip" and "Test" in event})
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write("### Legacy integration audit (non-blocking)\n\n")
+              summary.write("Outcome: **" + os.environ.get("LEGACY_OUTCOME", "not-run") + "**. This is separate from the required package and regression checks.\n\n")
+              summary.write("Failed tests: " + str(len(failed)) + "; skipped tests: " + str(len(skipped)) + ".\n\n")
+              for name in failed:
+                  summary.write("- Failed: `" + name + "`\n")
+              for name in skipped:
+                  summary.write("- Skipped: `" + name + "`\n")
+              if not log.exists():
+                  summary.write("- The audit did not execute; no full-suite pass is claimed.\n")
+          PY
+      - name: Upload test evidence
+        if: always()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7
+        with:
+          name: test-evidence
+          path: |
+            regression-results.jsonl
+            legacy-integration.jsonl
+          if-no-files-found: warn
+      - name: Dependency logs
+        if: failure()
+        run: cat "$RUNNER_TEMP/minio.log" || true

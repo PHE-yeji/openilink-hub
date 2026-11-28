@@ -8,7 +8,6 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/openilink/openilink-hub/internal/store"
 )
@@ -216,7 +215,7 @@ func TestInstallFlow_FullNotifyAndVerify(t *testing.T) {
 	defer mock.close()
 
 	db := &mockInstallDB{}
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := allowedAppTestClient(t, mock.server.URL)
 
 	inst := &store.AppInstallation{
 		ID:            "inst-001",
@@ -286,7 +285,7 @@ func TestInstallFlow_NotifyAppReturns500(t *testing.T) {
 	defer mock.close()
 
 	db := &mockInstallDB{}
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := allowedAppTestClient(t, mock.server.URL)
 
 	inst := &store.AppInstallation{
 		ID:            "inst-002",
@@ -318,7 +317,7 @@ func TestInstallFlow_NotifyAppReturnsNoRequestURL(t *testing.T) {
 	defer mock.close()
 
 	db := &mockInstallDB{}
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := allowedAppTestClient(t, mock.server.URL)
 
 	inst := &store.AppInstallation{
 		ID:            "inst-003",
@@ -352,7 +351,7 @@ func TestInstallFlow_AutoVerifyWrongChallenge(t *testing.T) {
 	defer srv.Close()
 
 	db := &mockInstallDB{}
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := allowedAppTestClient(t, srv.URL)
 
 	verified := simulateAutoVerifyURL(client, "app-004", srv.URL, db)
 	if verified {
@@ -375,7 +374,7 @@ func TestInstallFlow_AutoVerifyServerError(t *testing.T) {
 	defer srv.Close()
 
 	db := &mockInstallDB{}
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := allowedAppTestClient(t, srv.URL)
 
 	verified := simulateAutoVerifyURL(client, "app-005", srv.URL, db)
 	if verified {
@@ -390,7 +389,7 @@ func TestInstallFlow_AutoVerifyServerError(t *testing.T) {
 
 func TestInstallFlow_AutoVerifyUnreachable(t *testing.T) {
 	db := &mockInstallDB{}
-	client := &http.Client{Timeout: 1 * time.Second}
+	client := allowedAppTestClient(t, "http://127.0.0.1:1")
 
 	verified := simulateAutoVerifyURL(client, "app-006", "http://127.0.0.1:1", db)
 	if verified {
@@ -409,7 +408,7 @@ func TestInstallFlow_EndToEnd_DynamicURL(t *testing.T) {
 	defer mock.close()
 
 	db := &mockInstallDB{}
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := allowedAppTestClient(t, mock.server.URL)
 
 	inst := &store.AppInstallation{
 		ID:            "inst-e2e",

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/openilink/openilink-hub/internal/outbound"
 	"github.com/openilink/openilink-hub/internal/store"
 )
 
@@ -105,10 +106,8 @@ type Dispatcher struct {
 // NewDispatcher creates a new Dispatcher with a default HTTP client.
 func NewDispatcher(s store.Store) *Dispatcher {
 	return &Dispatcher{
-		Store: s,
-		Client: &http.Client{
-			Timeout: deliveryTimeout,
-		},
+		Store:  s,
+		Client: outbound.NewClient(deliveryTimeout),
 	}
 }
 

@@ -7,14 +7,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
 	"github.com/openilink/openilink-hub/internal/ai"
 	appdelivery "github.com/openilink/openilink-hub/internal/app"
+	"github.com/openilink/openilink-hub/internal/outbound"
 	"github.com/openilink/openilink-hub/internal/provider"
 	"github.com/openilink/openilink-hub/internal/storage"
 	"github.com/openilink/openilink-hub/internal/store"
@@ -699,11 +698,6 @@ func (s *AI) resolveToolMedia(ctx context.Context, botID string, result *appdeli
 			return nil
 		}
 	} else if result.ReplyURL != "" {
-		u, err := url.Parse(result.ReplyURL)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
-			slog.Error("ai tool media: invalid url scheme", "bot", botID, "url", result.ReplyURL)
-			return nil
-		}
 		dlCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 		req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, result.ReplyURL, nil)
@@ -711,7 +705,9 @@ func (s *AI) resolveToolMedia(ctx context.Context, botID string, result *appdeli
 			slog.Error("ai tool media: bad url", "bot", botID, "url", result.ReplyURL, "err", err)
 			return nil
 		}
-		resp, err := safeHTTPClient.Do(req)
+		client := outbound.NewClient(30 * time.Second)
+		defer client.CloseIdleConnections()
+		resp, err := client.Do(req)
 		if err != nil {
 			slog.Error("ai tool media: download failed", "bot", botID, "url", result.ReplyURL, "err", err)
 			return nil
@@ -814,31 +810,6 @@ func parseCustomHeaders(raw string) map[string]string {
 		return m
 	}
 	return nil
-}
-
-// safeHTTPClient blocks connections to private/internal IPs at the dial level,
-// preventing SSRF via redirects and DNS rebinding.
-var safeHTTPClient = &http.Client{
-	Transport: &http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, fmt.Errorf("ssrf: invalid addr %q", addr)
-			}
-			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-			if err != nil {
-				return nil, fmt.Errorf("ssrf: dns lookup failed: %w", err)
-			}
-			for _, ip := range ips {
-				if ip.IP.IsLoopback() || ip.IP.IsPrivate() || ip.IP.IsLinkLocalUnicast() || ip.IP.IsLinkLocalMulticast() {
-					return nil, fmt.Errorf("ssrf: blocked private ip %s for host %s", ip.IP, host)
-				}
-			}
-			// Connect to the first allowed IP
-			d := &net.Dialer{}
-			return d.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
-		},
-	},
 }
 
 func (s *AI) setTokenUsage(span, rootSpan *store.SpanBuilder, prompt, completion, total, cached, reasoning int) {

@@ -25,6 +25,7 @@ func TestHandler_ForwardEvent(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer ts.Close()
+	t.Setenv("APP_ALLOWED_PRIVATE_HOSTS", strings.TrimPrefix(ts.URL, "http://"))
 
 	inst := &store.AppInstallation{
 		ID:               "inst-123",
@@ -109,6 +110,7 @@ func TestHandler_ForwardError(t *testing.T) {
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer ts.Close()
+	t.Setenv("APP_ALLOWED_PRIVATE_HOSTS", strings.TrimPrefix(ts.URL, "http://"))
 
 	inst := &store.AppInstallation{
 		ID:               "inst-123",
@@ -161,6 +163,7 @@ func TestHandler_DoubleEncodedConfig(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer ts.Close()
+	t.Setenv("APP_ALLOWED_PRIVATE_HOSTS", strings.TrimPrefix(ts.URL, "http://"))
 
 	// Config is a JSON-encoded string (double-encode: the frontend did JSON.stringify twice)
 	doubleEncoded, _ := json.Marshal(`{"forward_url":"` + ts.URL + `"}`)

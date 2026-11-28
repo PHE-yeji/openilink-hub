@@ -34,7 +34,7 @@ func NewFS(root, publicURL string) (*FSStore, error) {
 func (f *FSStore) safePath(key string) (string, error) {
 	// Reject absolute paths and clean the key first
 	clean := filepath.FromSlash(key)
-	if filepath.IsAbs(clean) {
+	if strings.HasPrefix(key, "/") || strings.HasPrefix(key, `\`) || filepath.IsAbs(clean) || filepath.VolumeName(clean) != "" {
 		return "", errors.New("storage: absolute path rejected")
 	}
 	p := filepath.Clean(filepath.Join(f.root, clean))

@@ -125,7 +125,7 @@ func TestDeliverEvent_Success(t *testing.T) {
 	defer srv.Close()
 
 	mock := &mockLogDB{}
-	d := newTestDispatcher(mock, srv.Client())
+	d := newTestDispatcher(mock, allowedAppTestClient(t, srv.URL))
 
 	inst := &store.AppInstallation{
 		ID: "inst-1", AppID: "app-1", BotID: "bot-1",
@@ -200,7 +200,7 @@ func TestDeliverEvent_CommandEnvelopeType(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	d := newTestDispatcher(&mockLogDB{}, srv.Client())
+	d := newTestDispatcher(&mockLogDB{}, allowedAppTestClient(t, srv.URL))
 	inst := &store.AppInstallation{
 		ID: "inst-1", AppID: "app-1", BotID: "bot-1",
 		AppWebhookSecret: "secret", AppWebhookURL: srv.URL,
@@ -227,7 +227,7 @@ func TestDeliverEvent_SyncReply(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	d := newTestDispatcher(&mockLogDB{}, srv.Client())
+	d := newTestDispatcher(&mockLogDB{}, allowedAppTestClient(t, srv.URL))
 	inst := &store.AppInstallation{
 		ID: "inst-1", AppID: "app-1", BotID: "bot-1",
 		AppWebhookSecret: "secret", AppWebhookURL: srv.URL,
@@ -251,7 +251,7 @@ func TestDeliverEvent_SyncReplyDefaultType(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	d := newTestDispatcher(&mockLogDB{}, srv.Client())
+	d := newTestDispatcher(&mockLogDB{}, allowedAppTestClient(t, srv.URL))
 	inst := &store.AppInstallation{
 		ID: "inst-1", AppID: "app-1", BotID: "bot-1",
 		AppWebhookSecret: "secret", AppWebhookURL: srv.URL,
@@ -273,7 +273,7 @@ func TestDeliverEvent_Failure500(t *testing.T) {
 	defer srv.Close()
 
 	mock := &mockLogDB{}
-	d := newTestDispatcher(mock, srv.Client())
+	d := newTestDispatcher(mock, allowedAppTestClient(t, srv.URL))
 	inst := &store.AppInstallation{
 		ID: "inst-1", AppID: "app-1", BotID: "bot-1",
 		AppWebhookSecret: "secret", AppWebhookURL: srv.URL,
@@ -302,7 +302,8 @@ func TestDeliverEvent_Timeout(t *testing.T) {
 	defer srv.Close()
 
 	mock := &mockLogDB{}
-	client := &http.Client{Timeout: 100 * time.Millisecond}
+	client := allowedAppTestClient(t, srv.URL)
+	client.Timeout = 100 * time.Millisecond
 	d := newTestDispatcher(mock, client)
 	inst := &store.AppInstallation{
 		ID: "inst-1", AppID: "app-1", BotID: "bot-1",
@@ -340,7 +341,7 @@ func TestDeliverEvent_EmptyResponseBody(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	d := newTestDispatcher(&mockLogDB{}, srv.Client())
+	d := newTestDispatcher(&mockLogDB{}, allowedAppTestClient(t, srv.URL))
 	inst := &store.AppInstallation{
 		ID: "inst-1", AppID: "app-1", BotID: "bot-1",
 		AppWebhookSecret: "secret", AppWebhookURL: srv.URL,
@@ -368,7 +369,7 @@ func TestDeliverEvent_SignatureVerification(t *testing.T) {
 	defer srv.Close()
 
 	secret := "verify-me"
-	d := newTestDispatcher(&mockLogDB{}, srv.Client())
+	d := newTestDispatcher(&mockLogDB{}, allowedAppTestClient(t, srv.URL))
 	inst := &store.AppInstallation{
 		ID: "inst-1", AppID: "app-1", BotID: "bot-1",
 		AppWebhookSecret: secret, AppWebhookURL: srv.URL,
@@ -391,7 +392,7 @@ func TestDeliverEvent_CreateLogError(t *testing.T) {
 	defer srv.Close()
 
 	mock := &mockLogDB{createLogErr: errFake}
-	d := newTestDispatcher(mock, srv.Client())
+	d := newTestDispatcher(mock, allowedAppTestClient(t, srv.URL))
 	inst := &store.AppInstallation{
 		ID: "inst-1", AppID: "app-1", BotID: "bot-1",
 		AppWebhookSecret: "secret", AppWebhookURL: srv.URL,
@@ -414,7 +415,7 @@ func TestDeliverEvent_TraceIDHeader(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	d := newTestDispatcher(&mockLogDB{}, srv.Client())
+	d := newTestDispatcher(&mockLogDB{}, allowedAppTestClient(t, srv.URL))
 	inst := &store.AppInstallation{
 		ID: "inst-1", AppID: "app-1", BotID: "bot-1",
 		AppWebhookSecret: "secret", AppWebhookURL: srv.URL,

@@ -20,7 +20,7 @@ func TestDeliverWithRetry_FirstAttemptSucceeds(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	d := newTestDispatcher(&mockLogDB{}, srv.Client())
+	d := newTestDispatcher(&mockLogDB{}, allowedAppTestClient(t, srv.URL))
 	inst := &store.AppInstallation{
 		ID: "inst-1", AppID: "app-1", BotID: "bot-1",
 		AppWebhookSecret: "secret", AppWebhookURL: srv.URL,
@@ -67,7 +67,7 @@ func TestDeliverWithRetry_FirstAttemptFails(t *testing.T) {
 	retryDelays = []time.Duration{0, 10 * time.Millisecond, 10 * time.Millisecond}
 	defer func() { retryDelays = origDelays }()
 
-	d := newTestDispatcher(&mockLogDB{}, srv.Client())
+	d := newTestDispatcher(&mockLogDB{}, allowedAppTestClient(t, srv.URL))
 	inst := &store.AppInstallation{
 		ID: "inst-1", AppID: "app-1", BotID: "bot-1",
 		AppWebhookSecret: "secret", AppWebhookURL: srv.URL,
@@ -103,7 +103,7 @@ func TestDeliverWithRetry_AllRetriesFail(t *testing.T) {
 	retryDelays = []time.Duration{0, 5 * time.Millisecond, 5 * time.Millisecond}
 	defer func() { retryDelays = origDelays }()
 
-	d := newTestDispatcher(&mockLogDB{}, srv.Client())
+	d := newTestDispatcher(&mockLogDB{}, allowedAppTestClient(t, srv.URL))
 	inst := &store.AppInstallation{
 		ID: "inst-1", AppID: "app-1", BotID: "bot-1",
 		AppWebhookSecret: "secret", AppWebhookURL: srv.URL,
@@ -141,7 +141,8 @@ func TestDeliverWithRetry_TimeoutThenRecover(t *testing.T) {
 	retryDelays = []time.Duration{0, 10 * time.Millisecond, 10 * time.Millisecond}
 	defer func() { retryDelays = origDelays }()
 
-	client := &http.Client{Timeout: 50 * time.Millisecond}
+	client := allowedAppTestClient(t, srv.URL)
+	client.Timeout = 50 * time.Millisecond
 	d := newTestDispatcher(&mockLogDB{}, client)
 	inst := &store.AppInstallation{
 		ID: "inst-1", AppID: "app-1", BotID: "bot-1",
@@ -169,7 +170,7 @@ func TestDeliverRetryAttempt(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	d := newTestDispatcher(&mockLogDB{}, srv.Client())
+	d := newTestDispatcher(&mockLogDB{}, allowedAppTestClient(t, srv.URL))
 	inst := &store.AppInstallation{
 		ID: "inst-1", AppID: "app-1", BotID: "bot-1",
 		AppWebhookSecret: "secret", AppWebhookURL: srv.URL,

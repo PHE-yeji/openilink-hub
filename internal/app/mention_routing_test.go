@@ -126,7 +126,7 @@ func TestMentionRouting_HandleWithCommand(t *testing.T) {
 		Enabled:       true,
 	}
 
-	d := newTestDispatcher(&mockLogDB{}, srv.Client())
+	d := newTestDispatcher(&mockLogDB{}, allowedAppTestClient(t, srv.URL))
 
 	// Deliver a command event (simulating what tryDeliverMention does)
 	event := NewEvent("command", map[string]any{
@@ -344,7 +344,7 @@ func TestMentionRouting_FullMentionToEventDelivery(t *testing.T) {
 	}
 
 	d := &Dispatcher{
-		Client: m.server.Client(),
+		Client: allowedAppTestClient(t, m.server.URL),
 		dbLog:  &mockLogDB{},
 		appDB:  store,
 	}
