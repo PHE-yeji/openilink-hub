@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -12,6 +11,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,33 +30,88 @@ import (
 	"github.com/openilink/openilink-hub/internal/storage"
 	"github.com/openilink/openilink-hub/internal/store"
 	"github.com/openilink/openilink-hub/internal/store/postgres"
+	"github.com/openilink/openilink-hub/internal/store/sqlite"
 )
 
 // ==================== Test infrastructure ====================
 
-func testDB(t *testing.T) *postgres.DB {
+func testDB(t *testing.T) store.Store {
 	t.Helper()
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		dsn = "postgres://openilink:openilink@localhost:15432/openilink_test?sslmode=disable"
+	if os.Getenv("TEST_DATABASE_URL") != "" {
+		return testPostgresDB(t)
 	}
-	// Pre-connect to reset schema if migrations were consolidated
-	preDB, err := sql.Open("pgx", dsn)
+	// Exercise the default deployment without requiring an external database,
+	// including on Windows developer machines and Windows CI runners.
+	db, err := sqlite.Open(filepath.Join(t.TempDir(), "集成 测试.db"))
 	if err != nil {
-		t.Skipf("skip: database unavailable: %v", err)
-	}
-	// Drop goose version table and legacy tables so migrations re-run from scratch
-	preDB.Exec("DROP TABLE IF EXISTS goose_db_version, schema_version, plugin_installs, plugin_versions, plugins CASCADE")
-	preDB.Close()
-
-	db, err := postgres.Open(dsn)
-	if err != nil {
-		t.Skipf("skip: database unavailable: %v", err)
-	}
-	for _, table := range []string{"app_event_logs", "app_api_logs", "app_installations", "apps", "plugin_installs", "plugin_versions", "plugins", "webhook_logs", "messages", "channels", "bots", "oauth_accounts", "sessions", "credentials", "users", "system_config"} {
-		db.Exec("DELETE FROM " + table)
+		t.Fatalf("open SQLite integration database: %v", err)
 	}
 	return db
+}
+
+func testPostgresDB(t *testing.T) *postgres.DB {
+	t.Helper()
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	configured := dsn != ""
+	if !configured {
+		dsn = "postgres://openilink:openilink@localhost:15432/openilink_test?sslmode=disable"
+	}
+	// Keep the migration ledger: deleting it while retaining tables makes the
+	// next fixture replay migrations against an already migrated schema.
+	db, err := postgres.Open(dsn)
+	if err != nil {
+		if !configured && strings.HasPrefix(err.Error(), "ping database:") {
+			t.Skipf("skip: database unavailable: %v", err)
+		}
+		t.Fatalf("open test database: %v", err)
+	}
+	// Clear data, including independent tables, without resetting migrations.
+	if _, err := db.Exec(`TRUNCATE
+        app_event_logs, app_api_logs, app_oauth_codes, app_installations, apps,
+        plugin_installs, plugin_versions, plugins, webhook_logs, messages,
+        channels, bots, oauth_accounts, sessions, credentials, users,
+        system_config, trace_spans, registries
+        RESTART IDENTITY CASCADE`); err != nil {
+		db.Close()
+		t.Fatalf("reset test database: %v", err)
+	}
+	return db
+}
+
+// Reopening the fixture must clear rows without replaying applied migrations.
+func TestDatabaseFixturePreservesMigrations(t *testing.T) {
+	if os.Getenv("TEST_DATABASE_URL") == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	for i := 0; i < 2; i++ {
+		opened := false
+		t.Run(fmt.Sprintf("open_%d", i), func(t *testing.T) {
+			db := testPostgresDB(t)
+			opened = true
+			defer db.Close()
+			for _, table := range []string{"users", "trace_spans", "system_config"} {
+				var count int
+				if err := db.QueryRow("SELECT COUNT(*) FROM " + table).Scan(&count); err != nil {
+					t.Fatal(err)
+				}
+				if count != 0 {
+					t.Errorf("%s has %d rows after fixture reset", table, count)
+				}
+			}
+			if _, err := db.CreateUser("fixture_user", "Fixture User"); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.SetConfig("fixture", "value"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec("INSERT INTO trace_spans (trace_id, span_id, name, start_time) VALUES ('fixture_trace', 'fixture_span', 'fixture', 0)"); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if !opened {
+			t.Fatal("configured database fixture silently skipped instead of opening")
+		}
+	}
 }
 
 type testEnv struct {
@@ -340,7 +395,7 @@ func TestRegisterAndLogin(t *testing.T) {
 	defer env.close()
 
 	// First user → admin
-	env.register("admin", "password123")
+	env.register("fixtureadmin", "password123")
 	code, me := env.get("/api/me")
 	assertCode(t, "GET /me", code, 200)
 	if me["role"] != "superadmin" {
@@ -353,13 +408,13 @@ func TestRegisterAndLogin(t *testing.T) {
 	assertCode(t, "after logout", code, 401)
 
 	// Login
-	env.login("admin", "password123")
+	env.login("fixtureadmin", "password123")
 	code, _ = env.get("/api/me")
 	assertCode(t, "after login", code, 200)
 
 	// Wrong password
 	env.post("/api/auth/logout", nil)
-	code, _ = env.postCode("/api/auth/login", map[string]string{"username": "admin", "password": "wrong"})
+	code, _ = env.postCode("/api/auth/login", map[string]string{"username": "fixtureadmin", "password": "wrong"})
 	assertCode(t, "wrong password", code, 401)
 
 	// Second user → member
@@ -377,6 +432,10 @@ func TestRegisterValidation(t *testing.T) {
 	// Empty username
 	code, _ := env.postCode("/api/auth/register", map[string]string{"username": "", "password": "password123"})
 	assertCode(t, "empty username", code, 400)
+
+	// Reserved usernames stay invalid; fixture accounts use nonreserved names.
+	code, _ = env.postCode("/api/auth/register", map[string]string{"username": "admin", "password": "password123"})
+	assertCode(t, "reserved username", code, 400)
 
 	// Short password
 	code, _ = env.postCode("/api/auth/register", map[string]string{"username": "u", "password": "short"})
@@ -456,7 +515,19 @@ func TestOAuthProviders(t *testing.T) {
 	code, result := env.get("/api/auth/oauth/providers")
 	assertCode(t, "GET providers", code, 200)
 	// No providers configured → empty list
-	providers := result["providers"].([]any)
+	raw, exists := result["providers"]
+	if !exists {
+		t.Fatalf("missing providers field: %#v", result)
+	}
+	// An unconfigured provider slice is encoded as JSON null.
+	var providers []any
+	if raw != nil {
+		var ok bool
+		providers, ok = raw.([]any)
+		if !ok {
+			t.Fatalf("providers = %#v, want array or null", raw)
+		}
+	}
 	if len(providers) != 0 {
 		t.Errorf("expected 0 providers, got %d", len(providers))
 	}
@@ -911,7 +982,7 @@ func TestAdminUserManagement(t *testing.T) {
 	env := setup(t)
 	defer env.close()
 
-	env.register("admin", "password123") // first user = admin
+	env.register("fixtureadmin", "password123") // first user = admin
 	adminID := env.userID()
 
 	// Create user via admin API
@@ -961,7 +1032,7 @@ func TestAdminRequiresAdminRole(t *testing.T) {
 	env := setup(t)
 	defer env.close()
 
-	env.register("admin", "password123")
+	env.register("fixtureadmin", "password123")
 	env.post("/api/auth/logout", nil)
 	env.register("member", "password123")
 
@@ -979,7 +1050,7 @@ func TestAdminOAuthConfig(t *testing.T) {
 	env := setup(t)
 	defer env.close()
 
-	env.register("admin", "password123")
+	env.register("fixtureadmin", "password123")
 
 	// Get config (empty)
 	code, config := env.get("/api/admin/config/oauth")
@@ -1013,7 +1084,11 @@ func TestAdminOAuthConfig(t *testing.T) {
 	pList := providers["providers"].([]any)
 	found := false
 	for _, p := range pList {
-		if p == "github" {
+		info, ok := p.(map[string]any)
+		if !ok {
+			t.Fatalf("provider = %#v, want provider object", p)
+		}
+		if info["name"] == "github" && info["type"] == "oauth" {
 			found = true
 		}
 	}
@@ -1034,7 +1109,7 @@ func TestAdminOAuthConfigRequiresAdmin(t *testing.T) {
 	env := setup(t)
 	defer env.close()
 
-	env.register("admin", "password123")
+	env.register("fixtureadmin", "password123")
 	env.post("/api/auth/logout", nil)
 	env.register("member", "password123")
 
@@ -2108,7 +2183,19 @@ func TestMediaStorageAndProxy(t *testing.T) {
 	if err != nil {
 		t.Skipf("skip: MinIO unavailable: %v", err)
 	}
+	testMediaStorageAndProxy(t, objStore)
+}
 
+func TestLocalMediaStorageAndProxy(t *testing.T) {
+	objStore, err := storage.NewFS(filepath.Join(t.TempDir(), "本地 媒体"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	testMediaStorageAndProxy(t, objStore)
+}
+
+func testMediaStorageAndProxy(t *testing.T, objStore storage.Store) {
+	t.Helper()
 	db := testDB(t)
 	cfg := &config.Config{RPOrigin: "http://localhost", RPID: "localhost", RPName: "Test", Secret: "test"}
 	server := &api.Server{
@@ -2132,7 +2219,10 @@ func TestMediaStorageAndProxy(t *testing.T) {
 
 	// Register and login
 	data, _ := json.Marshal(map[string]string{"username": "mediauser", "password": "password123"})
-	resp, _ := client.Post(ts.URL+"/api/auth/register", "application/json", bytes.NewReader(data))
+	resp, err := client.Post(ts.URL+"/api/auth/register", "application/json", bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
 	resp.Body.Close()
 
 	// Get user ID
@@ -2158,22 +2248,23 @@ func TestMediaStorageAndProxy(t *testing.T) {
 		}},
 	})
 
-	// Message should be saved immediately
-	time.Sleep(50 * time.Millisecond)
-	msgs, _ := db.ListChannelMessages(ch.ID, "u@wx", 10)
-	if len(msgs) == 0 {
-		t.Fatal("no messages found")
+	// Wait for actual persisted media readiness, rather than assuming a timer
+	// is sufficient on either a Windows disk or a loaded CI host.
+	var msgs []store.Message
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var err error
+		msgs, err = db.ListChannelMessages(ch.ID, "u@wx", 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(msgs) > 0 && msgs[0].MediaStatus == "ready" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	earlyStatus := msgs[0].MediaStatus
-	t.Logf("early media_status = %s", earlyStatus)
-
-	// Wait for async download to complete
-	time.Sleep(500 * time.Millisecond)
-	msgs, _ = db.ListChannelMessages(ch.ID, "u@wx", 10)
-
-	status := msgs[0].MediaStatus
-	if status != "ready" {
-		t.Fatalf("media_status = %q, want ready", status)
+	if len(msgs) == 0 || msgs[0].MediaStatus != "ready" {
+		t.Fatalf("media was not persisted as ready: %+v", msgs)
 	}
 
 	var mediaKeys map[string]string

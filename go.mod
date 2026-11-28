@@ -2,6 +2,9 @@ module github.com/openilink/openilink-hub
 
 go 1.25.0
 
+// The pinned SILK source carries a portable size_t allocation fix for Windows.
+replace github.com/youthlin/silk => ./third_party/silk
+
 require (
 	github.com/coreos/go-oidc/v3 v3.17.0
 	github.com/dop251/goja v0.0.0-20260311135729-065cd970411c
