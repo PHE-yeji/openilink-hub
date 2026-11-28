@@ -215,6 +215,8 @@ func (s *Server) handleBindStatus(w http.ResponseWriter, r *http.Request) {
 						return
 					}
 					existing.Credentials = result.Credentials
+					// UpdateBotCredentials resets the persisted cursor; reset this snapshot too.
+					existing.SyncState = nil
 					existing.Status = "connected"
 					bot = existing
 				}
@@ -231,6 +233,7 @@ func (s *Server) handleBindStatus(w http.ResponseWriter, r *http.Request) {
 						return
 					}
 					sibling.Credentials = result.Credentials
+					sibling.SyncState = nil
 					sibling.ProviderID = creds.BotID
 					sibling.Status = "connected"
 					bot = sibling
@@ -250,7 +253,14 @@ func (s *Server) handleBindStatus(w http.ResponseWriter, r *http.Request) {
 				s.Store.CreateChannel(bot.ID, "默认", "", nil, nil)
 			}
 
-			s.BotManager.StartBot(context.Background(), bot)
+			if err := s.BotManager.StartBot(context.Background(), bot); err != nil {
+				slog.Error("start bound bot failed", "bot", bot.ID, "err", err)
+				if statusErr := s.Store.UpdateBotStatus(bot.ID, "error"); statusErr != nil {
+					slog.Error("persist failed bot status", "bot", bot.ID, "err", statusErr)
+				}
+				sendEvent("error", `{"message":"start bot failed"}`)
+				return
+			}
 
 			j, _ := json.Marshal(map[string]any{"status": "connected", "bot_id": bot.ID, "is_new": isNew})
 			sendEvent("status", string(j))
@@ -274,7 +284,15 @@ func (s *Server) handleReconnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.BotManager.StartBot(r.Context(), bot)
+	// The monitor outlives this HTTP request; StopBot owns its cancellation.
+	if err := s.BotManager.StartBot(context.Background(), bot); err != nil {
+		slog.Error("reconnect bot failed", "bot", bot.ID, "err", err)
+		if statusErr := s.Store.UpdateBotStatus(bot.ID, "error"); statusErr != nil {
+			slog.Error("persist failed bot status", "bot", bot.ID, "err", statusErr)
+		}
+		jsonError(w, "start bot failed", http.StatusInternalServerError)
+		return
+	}
 	jsonOK(w)
 }
 

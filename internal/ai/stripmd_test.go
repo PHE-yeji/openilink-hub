@@ -49,3 +49,32 @@ func TestStripMarkdown(t *testing.T) {
 		})
 	}
 }
+
+func TestStripMarkdownPreservesLineBoundaries(t *testing.T) {
+	cases := []struct {
+		name, input, want string
+	}{
+		{"plain LF", "first\nsecond", "first\nsecond"},
+		{"plain CRLF", "first\r\nsecond", "first\r\nsecond"},
+		{"paragraphs", "first\n\nsecond", "first\n\nsecond"},
+		{"list after paragraph", "first\n\n- second", "first\n\nsecond"},
+		{"CRLF list after paragraph", "first\r\n\r\n- second", "first\r\n\r\nsecond"},
+		{"indented list after paragraph", "first\n\n\t- second", "first\n\nsecond"},
+		{"numbered list after paragraph", "first\n\n1. second", "first\n\nsecond"},
+		{"empty list marker", "first\n-\nsecond", "first\n-\nsecond"},
+		{"empty numbered marker", "first\n1.\nsecond", "first\n1.\nsecond"},
+		{"heading marker on separate line", "#\nsecond", "#\nsecond"},
+		{"heading paragraph", "# Heading\n\nsecond", "Heading\n\nsecond"},
+		{"CRLF heading paragraph", "# Heading\r\n\r\nsecond", "Heading\r\n\r\nsecond"},
+		{"empty quote line", ">\nsecond", "  \nsecond"},
+		{"rule before paragraph", "---\n\nsecond", "\n\nsecond"},
+		{"inline code contents", "`first\nsecond`", "first\nsecond"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := StripMarkdown(c.input); got != c.want {
+				t.Errorf("StripMarkdown(%q) = %q, want %q", c.input, got, c.want)
+			}
+		})
+	}
+}

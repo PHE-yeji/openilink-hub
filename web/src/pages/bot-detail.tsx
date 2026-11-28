@@ -528,19 +528,16 @@ export function BotDetailPage() {
                         {parseTools(app.tools).length} 个命令
                       </span>
                     ) : null}
-                    {installedOnBot.has(app.id) ? (
-                      <span className="text-[11px] text-muted-foreground/50 shrink-0">已安装</span>
-                    ) : (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        className="shrink-0 gap-1.5"
-                        onClick={() => navigate(`/dashboard/accounts/${id}/install/${app.id}`)}
-                      >
-                        <Download className="h-3.5 w-3.5" />
-                        安装
-                      </Button>
-                    )}
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="shrink-0 gap-1.5"
+                      aria-label={`${installedOnBot.has(app.id) ? "安装另一个" : "安装"} ${app.name}`}
+                      onClick={() => navigate(`/dashboard/accounts/${id}/install/${app.id}`)}
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      {installedOnBot.has(app.id) ? "安装另一个" : "安装"}
+                    </Button>
                   </div>
                 ))}
               </div>
@@ -576,19 +573,16 @@ export function BotDetailPage() {
                         {app.description}
                       </p>
                     </div>
-                    {installedOnBot.has(app.id) ? (
-                      <span className="text-[11px] text-muted-foreground/50 shrink-0">已安装</span>
-                    ) : (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        className="shrink-0 gap-1.5"
-                        onClick={() => navigate(`/dashboard/accounts/${id}/install/${app.id}`)}
-                      >
-                        <Download className="h-3.5 w-3.5" />
-                        安装
-                      </Button>
-                    )}
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="shrink-0 gap-1.5"
+                      aria-label={`${installedOnBot.has(app.id) ? "安装另一个" : "安装"} ${app.name}`}
+                      onClick={() => navigate(`/dashboard/accounts/${id}/install/${app.id}`)}
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      {installedOnBot.has(app.id) ? "安装另一个" : "安装"}
+                    </Button>
                   </div>
                 ))}
               </div>

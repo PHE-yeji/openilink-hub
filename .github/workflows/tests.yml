@@ -49,9 +49,9 @@ jobs:
       - name: Build embedded frontend
         working-directory: web
         run: pnpm install --frozen-lockfile --ignore-scripts && pnpm run build
-      - name: Verify installation tool display
+      - name: Verify installation tools and multiple-install actions
         working-directory: web
-        run: pnpm test --run src/pages/installation-detail.test.tsx
+        run: pnpm test --run src/pages/installation-detail.test.tsx src/pages/bot-detail.test.tsx --pool=threads --maxWorkers=1
       - name: Start S3 test dependency
         run: |
           curl --fail --location --retry 3 \
