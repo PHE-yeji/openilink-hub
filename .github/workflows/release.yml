@@ -85,7 +85,7 @@ jobs:
         run: |
           $env:CC = 'C:\msys64\mingw64\bin\gcc.exe'
           if (-not (Test-Path -LiteralPath $env:CC)) {
-            $env:CC = (Get-Command gcc -CommandType Application -ErrorAction Stop).Source
+            $env:CC = (Get-Command gcc -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
           }
           $env:PATH = (Split-Path -Parent $env:CC) + ';' + $env:PATH
           $version = 'snapshot'
