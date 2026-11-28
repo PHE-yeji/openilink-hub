@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -54,6 +55,7 @@ func TestAIReplyRejectsToolsChangedDuringCompletion(t *testing.T) {
 				w.Write([]byte(`{"reply":"executed"}`))
 			}))
 			defer webhook.Close()
+			t.Setenv("APP_ALLOWED_PRIVATE_HOSTS", strings.TrimPrefix(webhook.URL, "http://"))
 			app, err := db.CreateApp(&store.App{OwnerID: u.ID, Name: "Tools", Slug: "delayed-tools", WebhookURL: webhook.URL, Tools: json.RawMessage(`[{"name":"removed"}]`)})
 			if err != nil {
 				t.Fatal(err)
@@ -93,6 +95,7 @@ func TestAIReplyRejectsToolsChangedDuringCompletion(t *testing.T) {
 			}
 			p := &toolsReplyProvider{}
 			s := &AI{Store: db, AppDisp: appdelivery.NewDispatcher(db)}
+			defer s.AppDisp.Close()
 			s.reply(Delivery{BotDBID: bot.ID, Provider: p, Message: provider.InboundMessage{Sender: "user"}, Content: "run the tool", MsgType: "text"})
 			if got := appCalls.Load(); got != 0 {
 				t.Errorf("changed tool invoked app %d times", got)
@@ -140,10 +143,12 @@ func TestExecuteToolCallRequiresEffectiveTool(t *testing.T) {
 				w.Write([]byte(`{"reply":"executed"}`))
 			}))
 			defer webhook.Close()
+			t.Setenv("APP_ALLOWED_PRIVATE_HOSTS", strings.TrimPrefix(webhook.URL, "http://"))
 			s := memstore.New()
 			s.AddApp(&store.App{ID: "app", Tools: json.RawMessage(`[{"name":"removed"}]`)})
 			s.AddInstallation(&store.AppInstallation{ID: "inst", AppID: "app", BotID: "bot", Enabled: true, Tools: json.RawMessage(tc.tools), ToolsOverride: tc.override, AppWebhookURL: webhook.URL})
 			a := &AI{Store: s, AppDisp: appdelivery.NewDispatcher(s)}
+			defer a.AppDisp.Close()
 			result := a.executeToolCall(context.Background(), Delivery{BotDBID: "bot"}, ai.ToolCallRequest{ID: "call", Name: "inst__" + tc.requested, Arguments: json.RawMessage(`{}`)}, nil)
 			if calls.Load() != tc.wantCalls {
 				t.Errorf("webhook calls = %d, want %d", calls.Load(), tc.wantCalls)
@@ -175,6 +180,7 @@ func TestCollectTools_InstallationOverrides(t *testing.T) {
 		t.Fatal(err)
 	}
 	ai := &AI{Store: s, AppDisp: appdelivery.NewDispatcher(s)}
+	defer ai.AppDisp.Close()
 	var names []string
 	for _, tool := range ai.collectTools("bot") {
 		names = append(names, tool.Function.Name)

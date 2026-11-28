@@ -42,6 +42,7 @@ checksum:
   name_template: checksums.txt
   extra_files:
     - glob: darwin-archives/*
+    - glob: windows-archives/*
 
 changelog:
   sort: asc
@@ -53,10 +54,11 @@ changelog:
 
 release:
   github:
-    owner: openilink
+    owner: "{{ .Env.GITHUB_REPOSITORY_OWNER }}"
     name: openilink-hub
   extra_files:
     - glob: darwin-archives/*
+    - glob: windows-archives/*
 
 dockers:
   - image_templates:

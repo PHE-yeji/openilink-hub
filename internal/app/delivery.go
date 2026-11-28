@@ -11,9 +11,11 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/openilink/openilink-hub/internal/outbound"
 	"github.com/openilink/openilink-hub/internal/store"
 )
 
@@ -54,12 +56,12 @@ type DeliveryResult struct {
 
 // eventEnvelope is the JSON structure POSTed to the app's webhook_url.
 type eventEnvelope struct {
-	V              int            `json:"v"`
-	Type           string         `json:"type"`
-	TraceID        string         `json:"trace_id"`
-	InstallationID string         `json:"installation_id"`
-	Bot            envelopBot     `json:"bot"`
-	Event          *Event         `json:"event"`
+	V              int        `json:"v"`
+	Type           string     `json:"type"`
+	TraceID        string     `json:"trace_id"`
+	InstallationID string     `json:"installation_id"`
+	Bot            envelopBot `json:"bot"`
+	Event          *Event     `json:"event"`
 }
 
 type envelopBot struct {
@@ -98,17 +100,20 @@ type Dispatcher struct {
 
 	// dbLog and appDB are optional interface overrides for testing.
 	// When nil, the real Store is used.
-	dbLog eventLogger
-	appDB appStore
+	dbLog      eventLogger
+	appDB      appStore
+	lifetimeMu sync.Mutex
+	lifetime   context.Context
+	cancel     context.CancelFunc
+	stopping   bool
+	work       sync.WaitGroup
 }
 
 // NewDispatcher creates a new Dispatcher with a default HTTP client.
 func NewDispatcher(s store.Store) *Dispatcher {
 	return &Dispatcher{
-		Store: s,
-		Client: &http.Client{
-			Timeout: deliveryTimeout,
-		},
+		Store:  s,
+		Client: outbound.NewClient(deliveryTimeout),
 	}
 }
 
@@ -129,6 +134,11 @@ func (d *Dispatcher) store() appStore {
 // DeliverEvent posts a signed event payload to the installation's webhook_url
 // and logs the delivery attempt. Returns the delivery result or an error.
 func (d *Dispatcher) DeliverEvent(inst *store.AppInstallation, event *Event) (*DeliveryResult, error) {
+	ctx, active := d.beginWork()
+	if !active {
+		return nil, fmt.Errorf("App dispatcher is closed")
+	}
+	defer d.work.Done()
 	if inst.AppWebhookURL == "" {
 		return nil, fmt.Errorf("installation %s has no webhook_url configured", inst.ID)
 	}
@@ -171,7 +181,7 @@ func (d *Dispatcher) DeliverEvent(inst *store.AppInstallation, event *Event) (*D
 	signature := computeSignature(inst.AppWebhookSecret, timestamp, body)
 
 	// Build request.
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, inst.AppWebhookURL, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, inst.AppWebhookURL, bytes.NewReader(body))
 	if err != nil {
 		d.markFailed(logID, err.Error(), 0, 0)
 		return nil, fmt.Errorf("build request: %w", err)

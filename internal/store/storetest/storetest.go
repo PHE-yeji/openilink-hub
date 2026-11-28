@@ -641,6 +641,80 @@ func TestMessageCRUD(t *testing.T, s store.Store) {
 		}
 	})
 
+	t.Run("ListMessagesBySenderBefore", func(t *testing.T) {
+		historyBot := mustCreateBot(t, s, u.ID, "HistoryBot")
+		otherBot := mustCreateBot(t, s, u.ID, "OtherHistoryBot")
+		save := func(botID, direction, from, to string) int64 {
+			t.Helper()
+			res, err := s.SaveMessage(&store.Message{BotID: botID, Direction: direction, FromUserID: from, ToUserID: to})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return res.ID
+		}
+		first := save(historyBot.ID, "inbound", "alice", "")
+		reply := save(historyBot.ID, "outbound", "", "alice")
+		save(historyBot.ID, "inbound", "bob", "")
+		save(historyBot.ID, "outbound", "", "bob")
+		save(otherBot.ID, "inbound", "alice", "")
+		save(otherBot.ID, "outbound", "", "alice")
+		current := save(historyBot.ID, "inbound", "alice", "")
+		later := save(historyBot.ID, "outbound", "", "alice")
+		for _, tc := range []struct {
+			name   string
+			before int64
+			limit  int
+			want   []int64
+		}{
+			{"history", current, 10, []int64{reply, first}},
+			{"latest_one", current, 1, []int64{reply}},
+			{"default_limit", current, 0, []int64{reply, first}},
+			{"negative_limit", current, -1, []int64{reply, first}},
+			{"oversized_limit", current, 201, []int64{reply, first}},
+			{"later_boundary", later, 10, []int64{current, reply, first}},
+			{"first_boundary", first, 10, nil},
+			{"zero_boundary", 0, 10, nil},
+			{"negative_boundary", -1, 10, nil},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				messages, err := s.ListMessagesBySenderBefore(historyBot.ID, "alice", tc.before, tc.limit)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(messages) != len(tc.want) {
+					t.Fatalf("got %d messages, want %d: %#v", len(messages), len(tc.want), messages)
+				}
+				for i, id := range tc.want {
+					if messages[i].ID != id {
+						t.Errorf("message[%d] ID = %d, want %d", i, messages[i].ID, id)
+					}
+				}
+			})
+		}
+		for _, sender := range []string{"", "unknown"} {
+			messages, err := s.ListMessagesBySenderBefore(historyBot.ID, sender, current, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(messages) != 0 {
+				t.Errorf("sender %q: got %d messages, want none", sender, len(messages))
+			}
+		}
+		for i := 0; i < 55; i++ {
+			save(historyBot.ID, "inbound", "alice", "")
+		}
+		boundary := save(historyBot.ID, "inbound", "alice", "")
+		for _, limit := range []int{-1, 0, 201} {
+			messages, err := s.ListMessagesBySenderBefore(historyBot.ID, "alice", boundary, limit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(messages) != 50 {
+				t.Errorf("limit %d: got %d messages, want default 50", limit, len(messages))
+			}
+		}
+	})
+
 	t.Run("ListChannelMessages", func(t *testing.T) {
 		msgs, err := s.ListChannelMessages(ch.ID, "sender1", 10)
 		if err != nil {

@@ -51,9 +51,11 @@ docker run -d -p 9800:9800 ghcr.io/openilink/openilink-hub:latest     # GHCR
 > 默认用 SQLite，不用装数据库，不用配任何东西。想用 PostgreSQL？设个 `DATABASE_URL` 就行。
 
 <a id="windows"></a>
-> **Windows 用户**：原生 Windows 不支持，请用以下任一方式：
-> - **Docker（推荐）**：`docker run -d -p 9800:9800 openilink/openilink-hub:latest`
-> - **WSL2**：在 WSL 的 Ubuntu/Debian 里按上面的 Linux 方式跑
+> **Windows amd64 用户**：使用原生 Windows ZIP，解压后在 PowerShell 中运行：
+> `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start.ps1`
+>
+> 打开 `http://localhost:9800`。默认仅监听本机，数据与密钥保存在用户数据目录，更新程序时请保留。
+> 源码构建、数据迁移与服务配置见 [Windows 使用说明](docs/windows.md)。
 
 ---
 
@@ -152,7 +154,7 @@ GitHub 上有不少 iLink 相关的开源项目，但大多是底层 SDK 或 Age
 - **App** — 已安装的 App 自动接收匹配的消息，通过 WebSocket 或 Webhook 投递
 - **WebSocket** — 毫秒级实时推送
 - **Webhook** — HTTP 回调，对接任意服务
-- **AI 自动回复** — 接入 OpenAI 兼容 API，Bot 自动对话
+- **AI 自动回复** — 接入 OpenAI 兼容 API，Bot 自动对话。历史按 Bot 和发送者隔离，当前消息只附加一次；每次新请求会在独立的 system 消息中注入当前 UTC 日期与时间（不受服务器本地时区影响），保留自定义系统提示词；同一请求的工具调用续轮复用该时间。
 
 **消息追踪** · 每条消息从收到到投递的完整链路，哪一步耗时多少一目了然，出问题快速定位。
 
@@ -400,6 +402,7 @@ go build -o oih .
 | `SECRET` | `change-me-in-production` | 服务端密钥，**生产必须改** |
 | `REGISTRY_URL` | — | 远程 App Registry 地址 |
 | `REGISTRY_ENABLED` | `true` | 是否启用远程 Registry |
+| `APP_ALLOWED_PRIVATE_HOSTS` | 空（禁止私网） | App 安装通知、URL 验证、事件 Webhook、内置 Bridge 事件转发与 App 回复媒体下载可访问的可信私网端点，逗号分隔的精确 `host:port`，如 `app.internal:8080,[::1]:9000`；仅运维环境变量可配置 |
 | `GITHUB_CLIENT_ID` | — | GitHub OAuth |
 | `GITHUB_CLIENT_SECRET` | — | GitHub OAuth |
 | `LINUXDO_CLIENT_ID` | — | LinuxDo OAuth |
@@ -409,6 +412,8 @@ go build -o oih .
 | `STORAGE_SECRET_KEY` | — | 存储密钥 |
 | `STORAGE_BUCKET` | — | 存储桶 |
 | `STORAGE_PUBLIC_URL` | — | 存储公开 URL |
+
+App 的上述出站 HTTP 请求默认仅允许公网地址；在实际连接时检查 DNS 的全部结果，并连接已检查的 IP。请求不使用 `HTTP_PROXY` / `HTTPS_PROXY`，不接受 URL 用户凭据，不跟随重定向。App 端点应直接返回响应，不能依赖 3xx 跳转。Docker 等私网部署须由运维在 `APP_ALLOWED_PRIVATE_HOSTS` 中逐一填写可信主机与端口（HTTP 默认端口 80、HTTPS 默认端口 443）；主机名不区分大小写，IPv6 须使用方括号。不支持通配符、单独主机名或全局放行；配置格式错误会阻止启动。App 成员配置无法放行私网。此策略仅覆盖上述 App 请求路径。
 
 <details>
 <summary><b>配置 OAuth 登录</b></summary>

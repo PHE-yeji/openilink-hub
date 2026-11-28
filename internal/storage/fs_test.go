@@ -86,6 +86,9 @@ func TestFSStorePathTraversal(t *testing.T) {
 		"bot1/../../etc/passwd",
 		"bot1/../../../etc/passwd",
 		"/etc/passwd",
+		`\etc\passwd`,
+		`\\server\share\file`,
+		`\\?\C:\Windows\system.ini`,
 		"bot1/2026/../../../../../../etc/passwd",
 	}
 

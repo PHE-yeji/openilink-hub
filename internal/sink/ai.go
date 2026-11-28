@@ -7,14 +7,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
 	"github.com/openilink/openilink-hub/internal/ai"
 	appdelivery "github.com/openilink/openilink-hub/internal/app"
+	"github.com/openilink/openilink-hub/internal/outbound"
 	"github.com/openilink/openilink-hub/internal/provider"
 	"github.com/openilink/openilink-hub/internal/storage"
 	"github.com/openilink/openilink-hub/internal/store"
@@ -82,7 +81,7 @@ func (s *AI) handleCommand(d Delivery, cmd string) {
 	}
 
 	sendText := func(text string) {
-		d.Provider.Send(context.Background(), provider.OutboundMessage{
+		d.Provider.Send(d.context(), provider.OutboundMessage{
 			Recipient: d.Message.Sender,
 			Text:      text,
 		})
@@ -159,7 +158,7 @@ func (s *AI) reply(d Delivery) {
 		})
 	}
 
-	ctx := context.Background()
+	ctx := d.context()
 	sender := d.Message.Sender
 
 	// Typing indicator
@@ -169,8 +168,14 @@ func (s *AI) reply(d Delivery) {
 			typingTicket = bcfg.TypingTicket
 			d.Provider.SendTyping(ctx, sender, typingTicket, true)
 			go func() {
-				time.Sleep(typingTimeout)
-				d.Provider.SendTyping(context.Background(), sender, typingTicket, false)
+				timer := time.NewTimer(typingTimeout)
+				defer timer.Stop()
+				select {
+				case <-ctx.Done():
+					return
+				case <-timer.C:
+					d.Provider.SendTyping(ctx, sender, typingTicket, false)
+				}
 			}()
 		}
 	}
@@ -228,7 +233,7 @@ func (s *AI) reply(d Delivery) {
 	}
 
 	// Build messages for conversation context (reused across tool-call rounds)
-	messages := ai.BuildMessages(ctx, cfg, s.Store, d.Channel.ID, sender, text, currentImages, resolver)
+	messages := ai.BuildBotMessages(ctx, cfg, s.Store, d.BotDBID, sender, text, d.SeqID, currentImages, resolver)
 	result, err := ai.CompleteMessages(ctx, cfg, messages, tools)
 	if err != nil {
 		slog.Error("ai completion failed", "bot", d.BotDBID, "err", err)
@@ -725,11 +730,6 @@ func (s *AI) resolveToolMedia(ctx context.Context, botID string, result *appdeli
 			return nil
 		}
 	} else if result.ReplyURL != "" {
-		u, err := url.Parse(result.ReplyURL)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
-			slog.Error("ai tool media: invalid url scheme", "bot", botID, "url", result.ReplyURL)
-			return nil
-		}
 		dlCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 		req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, result.ReplyURL, nil)
@@ -737,7 +737,9 @@ func (s *AI) resolveToolMedia(ctx context.Context, botID string, result *appdeli
 			slog.Error("ai tool media: bad url", "bot", botID, "url", result.ReplyURL, "err", err)
 			return nil
 		}
-		resp, err := safeHTTPClient.Do(req)
+		client := outbound.NewClient(30 * time.Second)
+		defer client.CloseIdleConnections()
+		resp, err := client.Do(req)
 		if err != nil {
 			slog.Error("ai tool media: download failed", "bot", botID, "url", result.ReplyURL, "err", err)
 			return nil
@@ -778,7 +780,7 @@ func (s *AI) resolveToolMedia(ctx context.Context, botID string, result *appdeli
 
 func (s *AI) stopTyping(d Delivery, ticket string) {
 	if ticket != "" {
-		d.Provider.SendTyping(context.Background(), d.Message.Sender, ticket, false)
+		d.Provider.SendTyping(d.context(), d.Message.Sender, ticket, false)
 	}
 }
 
@@ -787,7 +789,7 @@ func (s *AI) stopTyping(d Delivery, ticket string) {
 // only a generic message is shown to the user to avoid leaking internal URLs
 // or API response bodies.
 func (s *AI) sendErrorNotice(d Delivery, recipient string) {
-	if _, sendErr := d.Provider.Send(context.Background(), provider.OutboundMessage{
+	if _, sendErr := d.Provider.Send(d.context(), provider.OutboundMessage{
 		Recipient: recipient,
 		Text:      "⚠️ AI 回复失败，请稍后重试。",
 	}); sendErr != nil {
@@ -840,31 +842,6 @@ func parseCustomHeaders(raw string) map[string]string {
 		return m
 	}
 	return nil
-}
-
-// safeHTTPClient blocks connections to private/internal IPs at the dial level,
-// preventing SSRF via redirects and DNS rebinding.
-var safeHTTPClient = &http.Client{
-	Transport: &http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, fmt.Errorf("ssrf: invalid addr %q", addr)
-			}
-			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-			if err != nil {
-				return nil, fmt.Errorf("ssrf: dns lookup failed: %w", err)
-			}
-			for _, ip := range ips {
-				if ip.IP.IsLoopback() || ip.IP.IsPrivate() || ip.IP.IsLinkLocalUnicast() || ip.IP.IsLinkLocalMulticast() {
-					return nil, fmt.Errorf("ssrf: blocked private ip %s for host %s", ip.IP, host)
-				}
-			}
-			// Connect to the first allowed IP
-			d := &net.Dialer{}
-			return d.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
-		},
-	},
 }
 
 func (s *AI) setTokenUsage(span, rootSpan *store.SpanBuilder, prompt, completion, total, cached, reasoning int) {

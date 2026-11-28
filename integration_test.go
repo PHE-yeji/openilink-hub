@@ -11,6 +11,8 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,11 +31,26 @@ import (
 	"github.com/openilink/openilink-hub/internal/storage"
 	"github.com/openilink/openilink-hub/internal/store"
 	"github.com/openilink/openilink-hub/internal/store/postgres"
+	"github.com/openilink/openilink-hub/internal/store/sqlite"
 )
 
 // ==================== Test infrastructure ====================
 
-func testDB(t *testing.T) *postgres.DB {
+func testDB(t *testing.T) store.Store {
+	t.Helper()
+	if os.Getenv("TEST_DATABASE_URL") != "" {
+		return testPostgresDB(t)
+	}
+	// Exercise the default deployment without requiring an external database,
+	// including on Windows developer machines and Windows CI runners.
+	db, err := sqlite.Open(filepath.Join(t.TempDir(), "集成 测试.db"))
+	if err != nil {
+		t.Fatalf("open SQLite integration database: %v", err)
+	}
+	return db
+}
+
+func testPostgresDB(t *testing.T) *postgres.DB {
 	t.Helper()
 	dsn := os.Getenv("TEST_DATABASE_URL")
 	configured := dsn != ""
@@ -70,7 +87,7 @@ func TestDatabaseFixturePreservesMigrations(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		opened := false
 		t.Run(fmt.Sprintf("open_%d", i), func(t *testing.T) {
-			db := testDB(t)
+			db := testPostgresDB(t)
 			opened = true
 			defer db.Close()
 			for _, table := range []string{"users", "trace_spans", "system_config"} {
@@ -416,6 +433,10 @@ func TestRegisterValidation(t *testing.T) {
 	// Empty username
 	code, _ := env.postCode("/api/auth/register", map[string]string{"username": "", "password": "password123"})
 	assertCode(t, "empty username", code, 400)
+
+	// Reserved usernames stay invalid; fixture accounts use nonreserved names.
+	code, _ = env.postCode("/api/auth/register", map[string]string{"username": "admin", "password": "password123"})
+	assertCode(t, "reserved username", code, 400)
 
 	// Short password
 	code, _ = env.postCode("/api/auth/register", map[string]string{"username": "u", "password": "short"})
@@ -2163,7 +2184,19 @@ func TestMediaStorageAndProxy(t *testing.T) {
 	if err != nil {
 		t.Skipf("skip: MinIO unavailable: %v", err)
 	}
+	testMediaStorageAndProxy(t, objStore)
+}
 
+func TestLocalMediaStorageAndProxy(t *testing.T) {
+	objStore, err := storage.NewFS(filepath.Join(t.TempDir(), "本地 媒体"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	testMediaStorageAndProxy(t, objStore)
+}
+
+func testMediaStorageAndProxy(t *testing.T, objStore storage.Store) {
+	t.Helper()
 	db := testDB(t)
 	cfg := &config.Config{RPOrigin: "http://localhost", RPID: "localhost", RPName: "Test", Secret: "test"}
 	server := &api.Server{
@@ -2187,7 +2220,10 @@ func TestMediaStorageAndProxy(t *testing.T) {
 
 	// Register and login
 	data, _ := json.Marshal(map[string]string{"username": "mediauser", "password": "password123"})
-	resp, _ := client.Post(ts.URL+"/api/auth/register", "application/json", bytes.NewReader(data))
+	resp, err := client.Post(ts.URL+"/api/auth/register", "application/json", bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
 	resp.Body.Close()
 
 	// Get user ID
@@ -2213,22 +2249,23 @@ func TestMediaStorageAndProxy(t *testing.T) {
 		}},
 	})
 
-	// Message should be saved immediately
-	time.Sleep(50 * time.Millisecond)
-	msgs, _ := db.ListChannelMessages(ch.ID, "u@wx", 10)
-	if len(msgs) == 0 {
-		t.Fatal("no messages found")
+	// Wait for actual persisted media readiness, rather than assuming a timer
+	// is sufficient on either a Windows disk or a loaded CI host.
+	var msgs []store.Message
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var err error
+		msgs, err = db.ListChannelMessages(ch.ID, "u@wx", 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(msgs) > 0 && msgs[0].MediaStatus == "ready" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	earlyStatus := msgs[0].MediaStatus
-	t.Logf("early media_status = %s", earlyStatus)
-
-	// Wait for async download to complete
-	time.Sleep(500 * time.Millisecond)
-	msgs, _ = db.ListChannelMessages(ch.ID, "u@wx", 10)
-
-	status := msgs[0].MediaStatus
-	if status != "ready" {
-		t.Fatalf("media_status = %q, want ready", status)
+	if len(msgs) == 0 || msgs[0].MediaStatus != "ready" {
+		t.Fatalf("media was not persisted as ready: %+v", msgs)
 	}
 
 	var mediaKeys map[string]string
@@ -2724,6 +2761,7 @@ func TestAIToolImageReply(t *testing.T) {
 		})
 	}))
 	defer appSrv.Close()
+	t.Setenv("APP_ALLOWED_PRIVATE_HOSTS", strings.TrimPrefix(appSrv.URL, "http://"))
 
 	// --- Mock LLM server ---
 	var llmCallCount atomic.Int32
@@ -2927,9 +2965,6 @@ func TestAIToolImageReply(t *testing.T) {
 //     messages arrive over the WebSocket AND the webhook is also called,
 //     confirming the channels are independent.
 func TestAppEventDelivery_HTTPAndWebSocket(t *testing.T) {
-	env := setup(t)
-	defer env.close()
-
 	// --- Webhook receiver ---
 	var webhookCalls atomic.Int32
 	var webhookMu sync.Mutex
@@ -2944,6 +2979,9 @@ func TestAppEventDelivery_HTTPAndWebSocket(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer hookSrv.Close()
+	t.Setenv("APP_ALLOWED_PRIVATE_HOSTS", strings.TrimPrefix(hookSrv.URL, "http://"))
+	env := setup(t)
+	defer env.close()
 
 	// --- Create user, bot, app, installation ---
 	env.register("appdeliveryuser", "password123")
@@ -3075,5 +3113,142 @@ func TestAppEventDelivery_HTTPAndWebSocket(t *testing.T) {
 	time.Sleep(500 * time.Millisecond)
 	if webhookCalls.Load() != webhookBefore+1 {
 		t.Errorf("phase 2: want 1 extra webhook call (channels are independent), got %d", webhookCalls.Load()-webhookBefore)
+	}
+}
+
+func TestBotAIReceivesPriorConversationHistory(t *testing.T) {
+	type capturedMessage struct {
+		Role    string `json:"role"`
+		Content string `json:"content"`
+	}
+
+	var (
+		llmCalls atomic.Int32
+		callsMu  sync.Mutex
+		calls    [][]capturedMessage
+	)
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []capturedMessage `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		callsMu.Lock()
+		calls = append(calls, req.Messages)
+		callsMu.Unlock()
+		call := llmCalls.Add(1)
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"message":       map[string]any{"role": "assistant", "content": fmt.Sprintf("reply-%d", call)},
+				"finish_reason": "stop",
+			}},
+		})
+	}))
+	defer llmSrv.Close()
+
+	db, err := sqlite.Open(filepath.Join(t.TempDir(), "history-test.db"))
+	if err != nil {
+		t.Fatalf("open SQLite: %v", err)
+	}
+	defer db.Close()
+	if err := db.SetConfig("ai.api_key", "test-key"); err != nil {
+		t.Fatalf("set AI API key: %v", err)
+	}
+	for key, value := range map[string]string{"ai.base_url": llmSrv.URL, "ai.model": "test-model", "ai.system_prompt": "Keep this custom prompt."} {
+		if err := db.SetConfig(key, value); err != nil {
+			t.Fatalf("SetConfig(%s): %v", key, err)
+		}
+	}
+	user, err := db.CreateUser("aihistory", "AI History")
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	botObj, err := db.CreateBot(user.ID, "HistoryBot", "mock", "", mockserver.MockCredentials())
+	if err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+	if err := db.UpdateBotAIEnabled(botObj.ID, true); err != nil {
+		t.Fatalf("UpdateBotAIEnabled: %v", err)
+	}
+	botObj, err = db.GetBot(botObj.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherBot, err := db.CreateBot(user.ID, "OtherBot", "mock", "", mockserver.MockCredentials())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.SaveMessage(&store.Message{BotID: otherBot.ID, Direction: "inbound", FromUserID: "alice@wechat", ItemList: json.RawMessage(`[{"type":"text","text":"Other bot secret"}]`)}); err != nil {
+		t.Fatal(err)
+	}
+	hub := relay.NewHub(nil)
+	mgr := bot.NewManager(db, hub, &sink.AI{Store: db}, nil, "http://localhost")
+	defer mgr.StopAll()
+	if err := mgr.StartBot(context.Background(), botObj); err != nil {
+		t.Fatalf("StartBot: %v", err)
+	}
+
+	botInst, ok := mgr.GetInstance(botObj.ID)
+	if !ok {
+		t.Fatal("bot instance not found")
+	}
+	engine := botInst.Provider.(*mockserver.Provider).Engine()
+
+	waitForReply := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			rows, err := db.ListMessages(botObj.ID, 100, 0)
+			if err != nil {
+				t.Fatalf("ListMessages: %v", err)
+			}
+			replies := 0
+			for _, row := range rows {
+				if row.Direction == "outbound" {
+					replies++
+				}
+			}
+			// Provider.Send returns before the sink stores its reply. Wait for both.
+			if replies == want && len(engine.SentMessages()) == want {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for stored reply %d", want)
+	}
+
+	engine.InjectInbound(mockserver.InboundRequest{Sender: "alice@wechat", Text: "My favorite color is blue."})
+	waitForReply(1)
+	engine.InjectInbound(mockserver.InboundRequest{Sender: "alice@wechat", Text: "What is my favorite color?"})
+	waitForReply(2)
+	engine.InjectInbound(mockserver.InboundRequest{Sender: "bob@wechat", Text: "What did Alice say?"})
+	waitForReply(3)
+
+	callsMu.Lock()
+	defer callsMu.Unlock()
+	if len(calls) != 3 {
+		t.Fatalf("LLM calls = %d, want 3", len(calls))
+	}
+	for i, messages := range calls {
+		if len(messages) < 3 || messages[0].Role != "system" || messages[0].Content != "Keep this custom prompt." || messages[1].Role != "system" || !strings.HasPrefix(messages[1].Content, "Current date and time (UTC): ") {
+			t.Fatalf("request %d system messages = %#v", i, messages)
+		}
+		calls[i] = messages[2:]
+	}
+	wantAlice := []capturedMessage{
+		{Role: "user", Content: "My favorite color is blue."},
+		{Role: "assistant", Content: "reply-1"},
+		{Role: "user", Content: "What is my favorite color?"},
+	}
+	if !reflect.DeepEqual(calls[1], wantAlice) {
+		t.Errorf("second request messages = %#v, want %#v", calls[1], wantAlice)
+	}
+	wantBob := []capturedMessage{{Role: "user", Content: "What did Alice say?"}}
+	if !reflect.DeepEqual(calls[2], wantBob) {
+		t.Errorf("third request messages = %#v, want %#v", calls[2], wantBob)
 	}
 }

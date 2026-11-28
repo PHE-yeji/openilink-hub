@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -989,6 +990,7 @@ func TestAppAPI_FullListingLifecycle(t *testing.T) {
 		w.WriteHeader(200)
 	}))
 	defer webhookServer.Close()
+	t.Setenv("APP_ALLOWED_PRIVATE_HOSTS", strings.TrimPrefix(webhookServer.URL, "http://"))
 
 	// Step 1: Create app via API, then set version via store (version is not
 	// exposed in the create-app API but is required for listing submission).

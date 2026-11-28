@@ -115,7 +115,7 @@ func TestMockApp_URLVerification(t *testing.T) {
 		"challenge": challenge,
 	})
 
-	resp, err := http.Post(m.server.URL, "application/json", strings.NewReader(string(payload)))
+	resp, err := allowedAppTestClient(t, m.server.URL).Post(m.server.URL, "application/json", strings.NewReader(string(payload)))
 	if err != nil {
 		t.Fatalf("POST error: %v", err)
 	}
@@ -138,7 +138,7 @@ func TestMockApp_EventDeliveryWithSignature(t *testing.T) {
 	defer m.close()
 
 	mock := &mockLogDB{}
-	d := newTestDispatcher(mock, m.server.Client())
+	d := newTestDispatcher(mock, allowedAppTestClient(t, m.server.URL))
 
 	inst := &store.AppInstallation{
 		ID: "inst-int-1", AppID: "app-int-1", BotID: "bot-int-1",
@@ -198,7 +198,7 @@ func TestMockApp_CommandDelivery(t *testing.T) {
 	})
 	defer m.close()
 
-	d := newTestDispatcher(&mockLogDB{}, m.server.Client())
+	d := newTestDispatcher(&mockLogDB{}, allowedAppTestClient(t, m.server.URL))
 	inst := &store.AppInstallation{
 		ID: "inst-cmd-1", AppID: "app-cmd-1", BotID: "bot-cmd-1",
 		AppWebhookSecret: secret, AppWebhookURL: m.server.URL,
@@ -237,7 +237,7 @@ func TestMockApp_SyncReplyInResult(t *testing.T) {
 	})
 	defer m.close()
 
-	d := newTestDispatcher(&mockLogDB{}, m.server.Client())
+	d := newTestDispatcher(&mockLogDB{}, allowedAppTestClient(t, m.server.URL))
 	inst := &store.AppInstallation{
 		ID: "inst-r-1", AppID: "app-r-1", BotID: "bot-r-1",
 		AppWebhookSecret: "secret", AppWebhookURL: m.server.URL,
@@ -261,7 +261,7 @@ func TestMockApp_InvalidSignatureRejected(t *testing.T) {
 	defer m.close()
 
 	// Use a DIFFERENT secret for the installation, causing signature mismatch.
-	d := newTestDispatcher(&mockLogDB{}, m.server.Client())
+	d := newTestDispatcher(&mockLogDB{}, allowedAppTestClient(t, m.server.URL))
 	inst := &store.AppInstallation{
 		ID: "inst-bad-1", AppID: "app-bad-1", BotID: "bot-bad-1",
 		AppWebhookSecret: "wrong-secret", AppWebhookURL: m.server.URL,
@@ -281,7 +281,7 @@ func TestMockApp_MultipleEventsTracked(t *testing.T) {
 	m := newMockAppServer("", nil)
 	defer m.close()
 
-	d := newTestDispatcher(&mockLogDB{}, m.server.Client())
+	d := newTestDispatcher(&mockLogDB{}, allowedAppTestClient(t, m.server.URL))
 	inst := &store.AppInstallation{
 		ID: "inst-m-1", AppID: "app-m-1", BotID: "bot-m-1",
 		AppWebhookSecret: "secret", AppWebhookURL: m.server.URL,
@@ -328,7 +328,7 @@ func TestMockApp_FullFlowWithMatchAndDeliver(t *testing.T) {
 	}
 
 	d := &Dispatcher{
-		Client: m.server.Client(),
+		Client: allowedAppTestClient(t, m.server.URL),
 		dbLog:  &mockLogDB{},
 		appDB:  store,
 	}
