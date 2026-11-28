@@ -93,12 +93,16 @@ func TestWindowsServicePinsCanonicalDataArguments(t *testing.T) {
 	}
 	alias := filepath.Join(root, "数据 别名")
 	createServiceTestJunction(t, alias, physical)
+	canonicalPhysical, err := resolveServicePath(physical, false)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, suffix := range []string{"", filepath.Join("待创建", "子目录")} {
 		_, args, err := windowsServiceConfig(installConfig{ExecPath: exe, DataDir: filepath.Join(alias, suffix), Listen: "127.0.0.1:9800"})
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := filepath.Join(physical, suffix)
+		want := filepath.Join(canonicalPhysical, suffix)
 		if args[1] != want || args[5] != filepath.Join(want, "openilink.db") {
 			t.Errorf("service arguments retain junction alias instead of canonical target: %#v", args)
 		}

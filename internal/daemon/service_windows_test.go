@@ -53,6 +53,13 @@ func TestWindowsServiceArguments(t *testing.T) {
 	if err := os.WriteFile(cfg.ExecPath, []byte("inert executable fixture"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	// Windows may expose TEMP through an 8.3 alias (e.g. RUNNER~1). The
+	// installed command intentionally uses the real target, not that spelling.
+	var err error
+	cfg, err = canonicalWindowsInstallConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
 	c, args, err := windowsServiceConfig(cfg)
 	if err != nil {
 		t.Fatal(err)
