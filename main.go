@@ -2,31 +2,34 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/go-webauthn/webauthn/webauthn"
-	appdelivery "github.com/openilink/openilink-hub/internal/app"
 	"github.com/openilink/openilink-hub/internal/api"
+	appdelivery "github.com/openilink/openilink-hub/internal/app"
 	"github.com/openilink/openilink-hub/internal/auth"
 	"github.com/openilink/openilink-hub/internal/bot"
 	"github.com/openilink/openilink-hub/internal/builtin"
 	"github.com/openilink/openilink-hub/internal/config"
 	"github.com/openilink/openilink-hub/internal/daemon"
 	"github.com/openilink/openilink-hub/internal/push"
+	"github.com/openilink/openilink-hub/internal/registry"
 	"github.com/openilink/openilink-hub/internal/relay"
 	"github.com/openilink/openilink-hub/internal/sink"
+	"github.com/openilink/openilink-hub/internal/storage"
 	"github.com/openilink/openilink-hub/internal/store"
 	"github.com/openilink/openilink-hub/internal/store/postgres"
 	"github.com/openilink/openilink-hub/internal/store/sqlite"
-	"github.com/openilink/openilink-hub/internal/registry"
-	"github.com/openilink/openilink-hub/internal/storage"
 
 	// Register providers
 	_ "github.com/openilink/openilink-hub/internal/provider/ilink"
@@ -54,51 +57,72 @@ func openStore(dsn string) (store.Store, error) {
 }
 
 func main() {
+	if err := runMain(); err != nil {
+		slog.Error("hub stopped", "err", err)
+		os.Exit(1)
+	}
+}
+
+func runMain() error {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "version":
 			fmt.Printf("oih (OpeniLink Hub) %s (%s, %s)\n", version, commit, date)
-			return
+			return nil
 		case "install":
 			listen := ":9800"
+			if runtime.GOOS == "windows" {
+				listen = "127.0.0.1:9800"
+			}
 			if len(os.Args) > 2 {
 				listen = os.Args[2]
 			}
-			if err := daemon.Install(listen, config.DataDir()); err != nil {
-				fmt.Fprintf(os.Stderr, "install failed: %v\n", err)
-				os.Exit(1)
-			}
-			return
+			return daemon.Install(listen, config.DataDir())
 		case "uninstall":
-			if err := daemon.Uninstall(); err != nil {
-				fmt.Fprintf(os.Stderr, "uninstall failed: %v\n", err)
-				os.Exit(1)
+			return daemon.Uninstall()
+		case "service":
+			if len(os.Args) < 3 {
+				return errors.New("service requires an absolute installation data directory")
 			}
-			return
+			dataDir := os.Args[2]
+			os.Args = append([]string{os.Args[0]}, os.Args[3:]...)
+			return daemon.RunService(dataDir, func(ctx context.Context) error {
+				return run(ctx, config.Parse())
+			})
 		}
 	}
 
-	cfg := config.Parse()
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+	if err := daemon.LoadConsoleSecret(config.DataDir()); err != nil {
+		return fmt.Errorf("load saved console key: %w", err)
+	}
+	return run(ctx, config.Parse())
+}
 
-	// Ensure data directory exists for SQLite
-	if !strings.HasPrefix(cfg.DBPath, "postgres") {
-		if err := config.EnsureDataDir(); err != nil {
-			slog.Error("create data directory failed", "err", err)
-			os.Exit(1)
-		}
+// run owns the application lifetime for both console and SCM operation. All
+// cleanup is synchronous; callers receive startup, serve, and shutdown errors.
+func run(parent context.Context, cfg *config.Config) (result error) {
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	if err := config.EnsureDatabaseDir(cfg.DBPath); err != nil {
+		return fmt.Errorf("create database directory: %w", err)
 	}
 
 	// Database
 	s, err := openStore(cfg.DBPath)
 	if err != nil {
-		slog.Error("database open failed", "err", err)
-		os.Exit(1)
+		return fmt.Errorf("database open: %w", err)
 	}
-	defer s.Close()
+	defer func() {
+		if err := s.Close(); err != nil {
+			result = errors.Join(result, fmt.Errorf("database close: %w", err))
+		}
+	}()
 
 	// Seed builtin apps
 	if err := builtin.SeedApps(s); err != nil {
-		slog.Error("seed builtin apps failed", "err", err)
+		return fmt.Errorf("seed builtin apps: %w", err)
 	}
 
 	// WebAuthn
@@ -108,8 +132,7 @@ func main() {
 		RPOrigins:     []string{cfg.RPOrigin},
 	})
 	if err != nil {
-		slog.Error("webauthn init failed", "err", err)
-		os.Exit(1)
+		return fmt.Errorf("webauthn init: %w", err)
 	}
 
 	// Registry client
@@ -158,16 +181,14 @@ func main() {
 			PublicURL: publicURL,
 		})
 		if err != nil {
-			slog.Error("storage init failed (s3)", "err", err)
-			os.Exit(1)
+			return fmt.Errorf("storage init (s3): %w", err)
 		}
 		slog.Info("storage connected (s3)", "endpoint", cfg.StorageEndpoint, "bucket", cfg.StorageBucket)
 	} else if cfg.StoragePath != "" {
 		var err error
 		objStore, err = storage.NewFS(cfg.StoragePath, cfg.RPOrigin+"/api/v1/media")
 		if err != nil {
-			slog.Error("storage init failed (fs)", "err", err)
-			os.Exit(1)
+			return fmt.Errorf("storage init (fs): %w", err)
 		}
 		slog.Info("storage connected (fs)", "dir", cfg.StoragePath)
 	} else {
@@ -179,6 +200,7 @@ func main() {
 
 	hub := relay.NewHub(srv.SetupUpstreamHandler())
 	appDisp := appdelivery.NewDispatcher(s)
+	defer appDisp.Close()
 	aiSink := &sink.AI{Store: s, AppDisp: appDisp, Storage: objStore}
 	mgr := bot.NewManager(s, hub, aiSink, objStore, cfg.RPOrigin)
 	aiSink.BotManager = mgr
@@ -189,13 +211,17 @@ func main() {
 	mgr.SetAppWSHub(srv.AppWSHub)
 	mgr.SetPushHub(srv.PushHub)
 
-	// Start all saved bots
-	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer cancel()
-	mgr.StartAll(ctx)
+	// Bind before starting workers so listen failures unwind without starting bots.
+	listener, err := net.Listen("tcp", cfg.ListenAddr)
+	if err != nil {
+		return fmt.Errorf("HTTP listen: %w", err)
+	}
+	defer listener.Close()
 
 	// Periodic cleanup
+	cleanupDone := make(chan struct{})
 	go func() {
+		defer close(cleanupDone)
 		ticker := time.NewTicker(1 * time.Hour)
 		defer ticker.Stop()
 		for {
@@ -207,26 +233,22 @@ func main() {
 			}
 		}
 	}()
+	defer func() {
+		cancel()
+		mgr.StopAll()
+		<-cleanupDone
+	}()
+	// StopAll runs before the database-close defer, including on serve failures.
+	mgr.StartAll(ctx)
 
 	// HTTP server
 	httpSrv := &http.Server{
-		Addr:    cfg.ListenAddr,
-		Handler: srv.Handler(),
+		Addr:        cfg.ListenAddr,
+		Handler:     srv.Handler(),
+		BaseContext: func(net.Listener) context.Context { return ctx },
 	}
 
-	go func() {
-		<-ctx.Done()
-		slog.Info("shutting down...")
-		mgr.StopAll()
-		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer shutCancel()
-		httpSrv.Shutdown(shutCtx)
-	}()
-
-	fmt.Printf("OpeniLink Hub %s (%s, %s) running on http://localhost%s\n", version, commit, date, cfg.ListenAddr)
+	fmt.Printf("OpeniLink Hub %s (%s, %s) listening on %s\nOpen: %s\n", version, commit, date, listener.Addr(), cfg.RPOrigin)
 	fmt.Printf("Data: %s\n", config.DataDir())
-	if err := httpSrv.ListenAndServe(); err != http.ErrServerClosed {
-		slog.Error("server error", "err", err)
-		os.Exit(1)
-	}
+	return daemon.Serve(ctx, httpSrv, listener)
 }
