@@ -1476,14 +1476,14 @@ func TestBotAPI_UpdateTools(t *testing.T) {
 		if body["tool_count"] != float64(2) {
 			t.Errorf("tool_count = %v, want 2", body["tool_count"])
 		}
-		if body["scope"] != "app" {
-			t.Errorf("scope = %v, want app", body["scope"])
+		if body["scope"] != "installation" {
+			t.Errorf("scope = %v, want installation", body["scope"])
 		}
 
 		// Verify tools were actually updated
-		updated, err := env.store.GetApp(app.ID)
+		updated, err := env.store.GetInstallation(inst.ID)
 		if err != nil {
-			t.Fatalf("GetApp: %v", err)
+			t.Fatalf("GetInstallation: %v", err)
 		}
 		var tools []map[string]any
 		json.Unmarshal(updated.Tools, &tools)

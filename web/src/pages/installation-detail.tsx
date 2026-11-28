@@ -69,7 +69,7 @@ function buildNavSections(app: any, inst?: any) {
   const items: { key: SectionKey; label: string; icon: any }[] = [
     { key: "token", label: "Token & 使用", icon: Key },
   ];
-  if (parseTools(app?.tools).length > 0 || parseTools(inst?.tools).length > 0) {
+  if (inst?.tools_override || parseTools(app?.tools).length > 0) {
     items.push({ key: "tools", label: "命令 / 工具", icon: Terminal });
   }
   const instScopes: string[] = inst?.scopes || [];
@@ -290,32 +290,23 @@ export function InstallationDetailPage() {
           {section === "token" && <TokenSection app={app} inst={inst} />}
           {section === "tools" &&
             (() => {
-              const appTools = parseTools(app?.tools);
-              const instTools = parseTools(inst?.tools);
+              const tools = parseTools(inst?.tools_override ? inst?.tools : app?.tools);
               return (
                 <div className="space-y-6">
                   <div>
                     <h2 className="text-base font-semibold">命令 / 工具</h2>
                     <p className="text-sm text-muted-foreground mt-1">此安装可用的命令和工具。</p>
                   </div>
-                  {instTools.length > 0 ? (
-                    <Card className="p-5 space-y-3">
-                      <h3 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
-                        自定义命令
-                      </h3>
-                      <ToolsDisplay tools={instTools} />
-                    </Card>
-                  ) : null}
-                  {appTools.length > 0 ? (
-                    <Card className="p-5 space-y-3">
-                      {instTools.length > 0 ? (
-                        <h3 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
-                          应用命令
-                        </h3>
-                      ) : null}
-                      <ToolsDisplay tools={appTools} />
-                    </Card>
-                  ) : null}
+                  <Card className="p-5 space-y-3">
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
+                      {inst?.tools_override ? "自定义命令" : "应用命令"}
+                    </h3>
+                    {tools.length > 0 ? (
+                      <ToolsDisplay tools={tools} />
+                    ) : (
+                      <p className="text-sm text-muted-foreground">暂无可用工具</p>
+                    )}
+                  </Card>
                 </div>
               );
             })()}

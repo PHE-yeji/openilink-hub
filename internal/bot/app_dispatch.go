@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -94,8 +95,11 @@ func (m *Manager) tryDeliverMention(inst *Instance, msg provider.InboundMessage,
 	rootSpan.AddEvent("match_handle", map[string]any{"handle": handle, "app.name": installation.AppName})
 
 	if strings.HasPrefix(text, "/") {
-		cmd, cmdArgs := appdelivery.SplitFirstField(text[1:])
-		command := strings.ToLower(cmd)
+		matched, command, cmdArgs, err := m.appDisp.MatchCommand(inst.DBID, content)
+		if err != nil || len(matched) == 0 {
+			rootSpan.AddEvent("match_handle_command_miss", map[string]any{"handle": handle})
+			return true
+		}
 		event := appdelivery.NewEvent("command", map[string]any{
 			"command": command, "text": cmdArgs,
 			"sender": map[string]any{"id": msg.Sender, "role": "user"},
@@ -214,6 +218,26 @@ func (m *Manager) tryDeliverCommand(inst *Instance, msg provider.InboundMessage,
 			slog.Debug("command not matched", "bot", inst.DBID, "command", command)
 		}
 		return false
+	}
+	if len(installations) > 1 {
+		var choices []string
+		for _, installation := range installations {
+			if installation.Handle != "" {
+				choices = append(choices, "@"+installation.Handle+" /"+command)
+			}
+		}
+		sort.Strings(choices)
+		text := "多个应用支持 /" + command + "，请使用 @handle 指定应用"
+		if len(choices) > 0 {
+			text += "：\n" + strings.Join(choices, "\n")
+		} else {
+			text += "（请先在控制台设置安装 handle）。"
+		}
+		rootSpan.AddEvent("match_command_ambiguous", map[string]any{"command": command, "installations": len(installations)})
+		ctx, cancel := context.WithTimeout(inst.context(), 15*time.Second)
+		defer cancel()
+		m.sendAppText(ctx, inst, msg.Sender, msg.ContextToken, text)
+		return true
 	}
 
 	slog.Info("command matched", "bot", inst.DBID, "command", command, "installations", len(installations))

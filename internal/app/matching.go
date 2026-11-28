@@ -79,9 +79,10 @@ func (d *Dispatcher) MatchCommand(botID string, content string) ([]store.AppInst
 		return nil, "", "", fmt.Errorf("list installations: %w", err)
 	}
 
+	handle, _, _ := ParseMention(content)
 	var matched []store.AppInstallation
 	for _, inst := range installations {
-		if !inst.Enabled {
+		if !inst.Enabled || (handle != "" && inst.Handle != handle) {
 			continue
 		}
 
@@ -92,13 +93,7 @@ func (d *Dispatcher) MatchCommand(botID string, content string) ([]store.AppInst
 			continue
 		}
 
-		if appHasCommand(app, command) {
-			matched = append(matched, inst)
-			continue
-		}
-
-		// Check installation-level tools
-		if instHasCommand(&inst, command) {
+		if toolsHaveCommand(inst.EffectiveTools(app), command) {
 			matched = append(matched, inst)
 		}
 	}
@@ -182,14 +177,15 @@ func parseCommand(content string) (string, string) {
 
 // appHasCommand checks whether an app has a tool with a matching Command trigger.
 func appHasCommand(app *store.App, commandName string) bool {
-	if app == nil || len(app.Tools) == 0 {
+	if app == nil {
 		return false
 	}
+	return toolsHaveCommand(app.Tools, commandName)
+}
 
+func toolsHaveCommand(raw json.RawMessage, commandName string) bool {
 	var tools []store.AppTool
-	if err := json.Unmarshal(app.Tools, &tools); err != nil {
-		slog.Error("failed to unmarshal app tools",
-			"app_id", app.ID, "err", err)
+	if err := json.Unmarshal(raw, &tools); err != nil {
 		return false
 	}
 
@@ -198,26 +194,6 @@ func appHasCommand(app *store.App, commandName string) bool {
 			continue
 		}
 		if strings.ToLower(tool.Command) == strings.ToLower(commandName) {
-			return true
-		}
-	}
-	return false
-}
-
-// instHasCommand checks whether an installation has a tool with a matching Command trigger.
-func instHasCommand(inst *store.AppInstallation, commandName string) bool {
-	if len(inst.Tools) == 0 || string(inst.Tools) == "[]" {
-		return false
-	}
-	var tools []store.AppTool
-	if err := json.Unmarshal(inst.Tools, &tools); err != nil {
-		return false
-	}
-	for _, t := range tools {
-		if t.Command == "" {
-			continue
-		}
-		if strings.ToLower(t.Command) == strings.ToLower(commandName) {
 			return true
 		}
 	}
@@ -284,4 +260,3 @@ func appSubscribesToEvent(app *store.App, eventType string) bool {
 	}
 	return false
 }
-

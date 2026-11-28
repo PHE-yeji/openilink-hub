@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +14,87 @@ import (
 	"github.com/openilink/openilink-hub/internal/store"
 	"github.com/openilink/openilink-hub/internal/store/memstore"
 )
+
+func TestDeliverToApps_CommandSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name, content string
+		disabled      bool
+		want          []string
+		guidance      bool
+		separateApps  bool
+	}{
+		{"ambiguous same app", "/run hello", false, nil, true, false},
+		{"ambiguous different apps", "/run hello", false, nil, true, true},
+		{"targeted command", "@second /run hello", false, []string{"second"}, false, false},
+		{"single enabled command", "/run hello", true, []string{"first"}, false, false},
+		{"generic subscriptions still fan out", "hello", false, []string{"first", "second"}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := memstore.New()
+			s.AddApp(&store.App{ID: "app", Tools: json.RawMessage(`[{"name":"run","command":"run"}]`), Events: json.RawMessage(`["message"]`)})
+			if tc.separateApps {
+				s.AddApp(&store.App{ID: "other", Tools: json.RawMessage(`[{"name":"run","command":"run"}]`), Events: json.RawMessage(`["message"]`)})
+			}
+			hub := appdelivery.NewWSHub()
+			channels := map[string]chan []byte{}
+			for _, id := range []string{"first", "second"} {
+				appID := "app"
+				if id == "second" && tc.separateApps {
+					appID = "other"
+				}
+				s.AddInstallation(&store.AppInstallation{ID: id, AppID: appID, BotID: "bot", Handle: id, Enabled: id != "second" || !tc.disabled, Scopes: json.RawMessage(`["message:read"]`)})
+				ch := make(chan []byte, 4)
+				channels[id] = ch
+				hub.Register(id, &appdelivery.WSConn{InstID: id, BotID: "bot", Send: ch})
+			}
+			fp := &fakeProvider{}
+			m := newTestManager(s, hub)
+			tracer, root := newTestTracer("bot")
+			msg, p := textMessage("sender", tc.content)
+			m.deliverToApps(&Instance{DBID: "bot", Provider: fp}, msg, p, tracer, root)
+			for id, ch := range channels {
+				want := false
+				for _, recipient := range tc.want {
+					if recipient == id {
+						want = true
+					}
+				}
+				select {
+				case data := <-ch:
+					if !want {
+						t.Errorf("unexpected app action on %s: %s", id, data)
+					}
+					var envelope struct {
+						Event struct {
+							Type string `json:"type"`
+							Data struct {
+								Command string `json:"command"`
+								Text    string `json:"text"`
+							} `json:"data"`
+						} `json:"event"`
+					}
+					if err := json.Unmarshal(data, &envelope); err != nil {
+						t.Fatal(err)
+					}
+					if strings.Contains(tc.content, "/run") && (envelope.Event.Type != "command" || envelope.Event.Data.Command != "run" || envelope.Event.Data.Text != "hello") {
+						t.Errorf("wrong command payload: %s", data)
+					}
+				default:
+					if want {
+						t.Errorf("no action on %s", id)
+					}
+				}
+			}
+			if tc.guidance {
+				if fp.sentTo != "sender" || !strings.Contains(fp.sentText, "@first /run") || !strings.Contains(fp.sentText, "@second /run") {
+					t.Errorf("missing targeted guidance: recipient=%q text=%q", fp.sentTo, fp.sentText)
+				}
+			} else if fp.sentText != "" {
+				t.Errorf("unexpected guidance: %q", fp.sentText)
+			}
+		})
+	}
+}
 
 func TestResolveMediaURLs(t *testing.T) {
 	baseURL := "https://hub.example.com"

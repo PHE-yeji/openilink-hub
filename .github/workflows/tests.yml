@@ -49,6 +49,9 @@ jobs:
       - name: Build embedded frontend
         working-directory: web
         run: pnpm install --frozen-lockfile --ignore-scripts && pnpm run build
+      - name: Verify installation tool display
+        working-directory: web
+        run: pnpm test --run src/pages/installation-detail.test.tsx
       - name: Start S3 test dependency
         run: |
           curl --fail --location --retry 3 \
