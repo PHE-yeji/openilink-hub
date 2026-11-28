@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"log/slog"
 	"time"
 
@@ -33,7 +34,12 @@ func (d *Dispatcher) DeliverWithRetry(inst *store.AppInstallation, event *Event)
 		"installation", inst.ID, "event", event.ID, "err", err)
 
 	// Remaining retries run in the background.
-	go d.retryInBackground(inst, event)
+	if ctx, active := d.beginWork(); active {
+		go func() {
+			defer d.work.Done()
+			d.retryInBackground(ctx, inst, event)
+		}()
+	}
 
 	// Return whatever we got from the first attempt (may be nil on hard error).
 	if result == nil {
@@ -43,14 +49,20 @@ func (d *Dispatcher) DeliverWithRetry(inst *store.AppInstallation, event *Event)
 }
 
 // retryInBackground runs retry attempts 1 and 2 with their respective delays.
-func (d *Dispatcher) retryInBackground(inst *store.AppInstallation, event *Event) {
+func (d *Dispatcher) retryInBackground(ctx context.Context, inst *store.AppInstallation, event *Event) {
 	for attempt := 1; attempt < maxRetries; attempt++ {
 		delay := retryDelays[attempt]
 		slog.Info("retry scheduled",
 			"installation", inst.ID, "event", event.ID,
 			"attempt", attempt, "delay", delay)
 
-		time.Sleep(delay)
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
 
 		result, err := d.deliverRetryAttempt(inst, event, attempt)
 		if err == nil {

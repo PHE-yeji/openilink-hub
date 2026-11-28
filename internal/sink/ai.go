@@ -82,7 +82,7 @@ func (s *AI) handleCommand(d Delivery, cmd string) {
 	}
 
 	sendText := func(text string) {
-		d.Provider.Send(context.Background(), provider.OutboundMessage{
+		d.Provider.Send(d.context(), provider.OutboundMessage{
 			Recipient: d.Message.Sender,
 			Text:      text,
 		})
@@ -159,7 +159,7 @@ func (s *AI) reply(d Delivery) {
 		})
 	}
 
-	ctx := context.Background()
+	ctx := d.context()
 	sender := d.Message.Sender
 
 	// Typing indicator
@@ -169,8 +169,14 @@ func (s *AI) reply(d Delivery) {
 			typingTicket = bcfg.TypingTicket
 			d.Provider.SendTyping(ctx, sender, typingTicket, true)
 			go func() {
-				time.Sleep(typingTimeout)
-				d.Provider.SendTyping(context.Background(), sender, typingTicket, false)
+				timer := time.NewTimer(typingTimeout)
+				defer timer.Stop()
+				select {
+				case <-ctx.Done():
+					return
+				case <-timer.C:
+					d.Provider.SendTyping(ctx, sender, typingTicket, false)
+				}
 			}()
 		}
 	}
@@ -752,7 +758,7 @@ func (s *AI) resolveToolMedia(ctx context.Context, botID string, result *appdeli
 
 func (s *AI) stopTyping(d Delivery, ticket string) {
 	if ticket != "" {
-		d.Provider.SendTyping(context.Background(), d.Message.Sender, ticket, false)
+		d.Provider.SendTyping(d.context(), d.Message.Sender, ticket, false)
 	}
 }
 
@@ -761,7 +767,7 @@ func (s *AI) stopTyping(d Delivery, ticket string) {
 // only a generic message is shown to the user to avoid leaking internal URLs
 // or API response bodies.
 func (s *AI) sendErrorNotice(d Delivery, recipient string) {
-	if _, sendErr := d.Provider.Send(context.Background(), provider.OutboundMessage{
+	if _, sendErr := d.Provider.Send(d.context(), provider.OutboundMessage{
 		Recipient: recipient,
 		Text:      "⚠️ AI 回复失败，请稍后重试。",
 	}); sendErr != nil {
