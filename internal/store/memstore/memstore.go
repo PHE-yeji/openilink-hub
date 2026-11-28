@@ -276,6 +276,10 @@ func (s *Store) MarkProcessed(int64) error                                      
 func (s *Store) GetUnprocessedMessages(string, int) ([]store.Message, error)       { return nil, nil }
 func (s *Store) PruneMessages(int) (int64, error)                                  { return 0, nil }
 
+func (s *Store) ListMessagesBySenderBefore(string, string, int64, int) ([]store.Message, error) {
+	return nil, nil
+}
+
 // --- AppStore (implemented) ---
 
 func (s *Store) GetApp(id string) (*store.App, error) {

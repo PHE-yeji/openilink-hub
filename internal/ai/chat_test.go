@@ -6,12 +6,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/openilink/openilink-hub/internal/store"
 	"github.com/openilink/openilink-hub/internal/store/postgres"
+	"github.com/openilink/openilink-hub/internal/store/sqlite"
 )
 
 // mockMessageStore implements store.MessageStore for testing.
@@ -28,6 +32,9 @@ func (m *mockMessageStore) ListMessages(_ string, _ int, _ int64) ([]store.Messa
 	return nil, nil
 }
 func (m *mockMessageStore) ListMessagesBySender(_, _ string, _ int) ([]store.Message, error) {
+	return nil, nil
+}
+func (m *mockMessageStore) ListMessagesBySenderBefore(_, _ string, _ int64, _ int) ([]store.Message, error) {
 	return nil, nil
 }
 func (m *mockMessageStore) GetMessagesSince(_ string, _ int64, _ int) ([]store.Message, error) {
@@ -704,4 +711,133 @@ func TestCompleteWithRealAPI(t *testing.T) {
 		t.Fatal("got empty reply")
 	}
 	t.Logf("AI reply: %s", result.Content)
+}
+
+func TestBuildMessagesCurrentRequestTime(t *testing.T) {
+	cfg := store.AIConfig{SystemPrompt: "Keep this custom prompt."}
+	builders := map[string]func() []Message{
+		"channel": func() []Message {
+			return BuildMessages(context.Background(), cfg, &mockMessageStore{}, "channel", "sender", "hello", nil, nil)
+		},
+		"bot": func() []Message {
+			return BuildBotMessages(context.Background(), cfg, &mockMessageStore{}, "bot", "sender", "hello", 10, nil, nil)
+		},
+	}
+	for name, build := range builders {
+		t.Run(name, func(t *testing.T) {
+			for request := 0; request < 2; request++ {
+				before := time.Now().UTC().Truncate(time.Second)
+				messages := build()
+				after := time.Now().UTC()
+				if len(messages) != 3 {
+					t.Fatalf("request %d: messages = %#v; want custom prompt, current time, user", request, messages)
+				}
+				if messages[0].Role != "system" || messages[0].Content != cfg.SystemPrompt {
+					t.Fatalf("custom prompt changed: %#v", messages[0])
+				}
+				if messages[1].Role != "system" {
+					t.Fatalf("time message role = %q", messages[1].Role)
+				}
+				content, ok := messages[1].Content.(string)
+				if !ok {
+					t.Fatalf("time content = %#v", messages[1].Content)
+				}
+				const prefix = "Current date and time (UTC): "
+				if !strings.HasPrefix(content, prefix) {
+					t.Fatalf("time content = %q", content)
+				}
+				stamp, err := time.Parse(time.RFC3339, strings.TrimPrefix(content, prefix))
+				if err != nil || stamp.Before(before) || stamp.After(after) {
+					t.Fatalf("timestamp %q outside request interval [%v, %v]: %v", content, before, after, err)
+				}
+			}
+		})
+	}
+}
+
+func TestBuildBotMessagesHistoryWithoutChannel(t *testing.T) {
+	db, err := sqlite.Open(filepath.Join(t.TempDir(), "history.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	user, err := db.CreateUser("history", "History")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bot, err := db.CreateBot(user.ID, "Bot", "mock", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherBot, err := db.CreateBot(user.ID, "Other", "mock", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	save := func(botID, direction, sender, recipient, text string) int64 {
+		t.Helper()
+		items, err := json.Marshal([]map[string]string{{"type": "text", "text": text}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := db.SaveMessage(&store.Message{BotID: botID, Direction: direction, FromUserID: sender, ToUserID: recipient, ItemList: items})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.ID
+	}
+	save(bot.ID, "inbound", "alice", "", "Remember blue")
+	save(bot.ID, "outbound", "", "alice", "I remember blue")
+	save(bot.ID, "inbound", "bob", "", "Bob secret")
+	save(otherBot.ID, "inbound", "alice", "", "Other bot secret")
+	currentID := save(bot.ID, "inbound", "alice", "", "What color?")
+	save(bot.ID, "inbound", "alice", "", "Later message")
+	full := []Message{{Role: "user", Content: "Remember blue"}, {Role: "assistant", Content: "I remember blue"}, {Role: "user", Content: "What color?"}}
+	for _, tc := range []struct {
+		name   string
+		limit  int
+		before int64
+		want   []Message
+	}{
+		{"default", 0, currentID, full},
+		{"configured", 1, currentID, full[1:]},
+		{"negative_default", -1, currentID, full},
+		{"invalid_boundary", 10, 0, full[2:]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			messages := BuildBotMessages(context.Background(), store.AIConfig{MaxHistory: tc.limit}, db, bot.ID, "alice", "What color?", tc.before, nil, nil)
+			var conversation []Message
+			for _, m := range messages {
+				if m.Role != "system" {
+					conversation = append(conversation, m)
+				}
+			}
+			if !reflect.DeepEqual(conversation, tc.want) {
+				t.Fatalf("conversation = %#v, want %#v", conversation, tc.want)
+			}
+		})
+	}
+
+}
+
+func TestBuildMessagesFixedRequestClock(t *testing.T) {
+	cfg := store.AIConfig{SystemPrompt: "Custom instructions stay verbatim."}
+	now := time.Date(2031, time.January, 2, 3, 4, 5, 0, time.FixedZone("test", 8*60*60))
+	first := buildMessages(context.Background(), cfg, nil, "hello", nil, nil, now)
+	second := buildMessages(context.Background(), cfg, nil, "hello again", nil, nil, now.Add(24*time.Hour))
+	for _, tc := range []struct {
+		messages   []Message
+		want, text string
+	}{
+		{first, "Current date and time (UTC): 2031-01-01T19:04:05Z", "hello"},
+		{second, "Current date and time (UTC): 2031-01-02T19:04:05Z", "hello again"},
+	} {
+		want := []Message{{Role: "system", Content: cfg.SystemPrompt}, {Role: "system", Content: tc.want}, {Role: "user", Content: tc.text}}
+		if !reflect.DeepEqual(tc.messages, want) {
+			t.Errorf("messages = %#v, want %#v", tc.messages, want)
+		}
+	}
+	withoutPrompt := buildMessages(context.Background(), store.AIConfig{}, nil, "hello", nil, nil, now)
+	if len(withoutPrompt) != 2 || withoutPrompt[0].Role != "system" || withoutPrompt[0].Content != "Current date and time (UTC): 2031-01-01T19:04:05Z" {
+		t.Fatalf("without custom prompt: %#v", withoutPrompt)
+	}
 }
