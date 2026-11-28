@@ -54,6 +54,9 @@ type AppInstallation struct {
 	CreatedAt int64           `json:"created_at"`
 	UpdatedAt int64           `json:"updated_at"`
 
+	// ToolsOverride distinguishes inherited tools from an explicit empty list.
+	ToolsOverride bool `json:"tools_override"`
+
 	// Joined from apps table
 	AppName          string `json:"app_name,omitempty"`
 	AppSlug          string `json:"app_slug,omitempty"`
@@ -65,6 +68,18 @@ type AppInstallation struct {
 	AppReadme        string `json:"app_readme,omitempty"`
 	AppGuide         string `json:"app_guide,omitempty"`
 	BotName          string `json:"bot_name,omitempty"`
+}
+
+// EffectiveTools returns the complete tool list for this installation. Shared
+// definitions apply only until installation tools have been explicitly set.
+func (i *AppInstallation) EffectiveTools(app *App) json.RawMessage {
+	if i.ToolsOverride {
+		return i.Tools
+	}
+	if app != nil {
+		return app.Tools
+	}
+	return nil
 }
 
 type AppReview struct {

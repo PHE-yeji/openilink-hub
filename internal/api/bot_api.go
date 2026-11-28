@@ -370,14 +370,8 @@ func base64Decode(s string) ([]byte, string, error) {
 }
 
 // handleBotAPIUpdateTools handles PUT /bot/v1/app/tools.
-// App dynamically updates its own tools. Requires tools:write scope.
-//
-// For local apps (registry=""), updates the app-level tools shared by all
-// installations. For marketplace/builtin apps the AppDef is immutable, so we
-// transparently fall back to per-installation tools — the natural place for
-// per-user tool registration (e.g. each Runner installation has its own
-// commands). This keeps existing marketplace app clients working without
-// requiring them to know about the app-vs-installation distinction.
+// Installation tokens can only update their own tools, regardless of app
+// registry or ownership. Shared definitions remain dashboard-author controlled.
 func (s *Server) handleBotAPIUpdateTools(w http.ResponseWriter, r *http.Request) {
 	inst := installationFromContext(r.Context())
 	if inst == nil {
@@ -391,9 +385,7 @@ func (s *Server) handleBotAPIUpdateTools(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Look up the app to decide whether to write app-level or installation-level
-	// tools. We treat a missing app as a real error (shouldn't happen since the
-	// installation references it).
+	// Keep the existing missing-app error for orphaned installations.
 	app, err := s.Store.GetApp(inst.AppID)
 	if err != nil {
 		botAPIError(w, "app not found", http.StatusNotFound)
@@ -410,33 +402,20 @@ func (s *Server) handleBotAPIUpdateTools(w http.ResponseWriter, r *http.Request)
 
 	// Validate tools is a JSON array
 	var toolsCheck []any
-	if err := json.Unmarshal(req.Tools, &toolsCheck); err != nil {
+	if err := json.Unmarshal(req.Tools, &toolsCheck); err != nil || toolsCheck == nil {
 		botAPIError(w, "tools must be a JSON array", http.StatusBadRequest)
 		return
 	}
 
-	// Marketplace/builtin apps can't mutate the shared AppDef — redirect to
-	// per-installation tools instead.
-	scope := "app"
-	if app.Registry != "" {
-		scope = "installation"
-		if err := s.Store.UpdateInstallationTools(inst.ID, req.Tools); err != nil {
-			botAPIError(w, "update failed", http.StatusInternalServerError)
-			return
-		}
-		slog.Info("marketplace app tools update redirected to installation",
-			"app_id", app.ID, "app_slug", app.Slug, "installation_id", inst.ID,
-			"registry", app.Registry, "tool_count", len(toolsCheck))
-	} else {
-		if err := s.Store.UpdateAppTools(app.ID, req.Tools); err != nil {
-			botAPIError(w, "update failed", http.StatusInternalServerError)
-			return
-		}
-		slog.Info("app tools updated via bot API", "app_id", app.ID, "app_slug", app.Slug, "tool_count", len(toolsCheck))
+	if err := s.Store.UpdateInstallationTools(inst.ID, req.Tools); err != nil {
+		botAPIError(w, "update failed", http.StatusInternalServerError)
+		return
 	}
+	slog.Info("installation tools updated via bot API",
+		"app_id", app.ID, "installation_id", inst.ID, "tool_count", len(toolsCheck))
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{"ok": true, "tool_count": len(toolsCheck), "scope": scope})
+	json.NewEncoder(w).Encode(map[string]any{"ok": true, "tool_count": len(toolsCheck), "scope": "installation"})
 }
 
 // handleBotAPIUpdateInstallationTools handles PUT /bot/v1/installation/tools.
@@ -462,7 +441,7 @@ func (s *Server) handleBotAPIUpdateInstallationTools(w http.ResponseWriter, r *h
 	}
 
 	var toolsCheck []any
-	if err := json.Unmarshal(req.Tools, &toolsCheck); err != nil {
+	if err := json.Unmarshal(req.Tools, &toolsCheck); err != nil || toolsCheck == nil {
 		botAPIError(w, "tools must be a JSON array", http.StatusBadRequest)
 		return
 	}

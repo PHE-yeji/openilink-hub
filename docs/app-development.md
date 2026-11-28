@@ -461,9 +461,9 @@ PUT /bot/v1/app/tools
 Authorization: Bearer {app_token}
 ```
 
-Dynamically update the **app-level** tools/commands at runtime. Requires `tools:write` scope. App-level tools are shared across all installations of the app.
+Dynamically update **this installation's** tools/commands at runtime. Requires `tools:write` scope on an enabled installation. The Bearer token never changes the shared app definition, even for local apps or installations owned by the app author. Shared tools remain editable by the author through the dashboard.
 
-For **marketplace / builtin** apps the AppDef is immutable, so this call is transparently routed to the per-installation tools instead (see `PUT /bot/v1/installation/tools`). The response will include `"scope": "installation"` in that case; for local apps it returns `"scope": "app"`. This means existing app clients can keep using this endpoint regardless of whether they are installed from the marketplace.
+This endpoint has the same installation scope as `PUT /bot/v1/installation/tools` for all registries. Its response always includes `"scope": "installation"`.
 
 | Field | Required | Description |
 |---|---|---|
@@ -471,7 +471,7 @@ For **marketplace / builtin** apps the AppDef is immutable, so this call is tran
 
 Response:
 ```json
-{"ok": true, "tool_count": 5, "scope": "app"}
+{"ok": true, "tool_count": 5, "scope": "installation"}
 ```
 
 ### Update Installation Tools
@@ -481,7 +481,7 @@ PUT /bot/v1/installation/tools
 Authorization: Bearer {app_token}
 ```
 
-Update **per-installation** tools/commands. Requires `tools:write` scope. Installation-level tools supplement the app-level tools -- during command matching, both sets are checked.
+Update **per-installation** tools/commands. Requires `tools:write` scope on an enabled installation. These tools replace the shared tools for both command matching and AI tool discovery. Submitting `{"tools": []}` explicitly disables all tools for this installation.
 
 Use this when different installations of the same app need different commands. For example, one installation might expose `/hn` while another exposes `/weather`.
 
@@ -497,13 +497,19 @@ Response:
 #### App-level vs Installation-level Tools
 
 ```
-App.Tools = [/echo, /ping]              -- shared by all installations
-Installation.Tools = [/hn, /weather]     -- per-installation only
+App.Tools = [/echo, /ping]               -- shared defaults
+Installation.Tools = [/hn, /weather]     -- explicit installation override
 
-Command matching merges both sets:
-  /echo    -> matched (from App)
-  /weather -> matched (from Installation)
+Effective tools after the update:
+  /echo    -> not matched
+  /weather -> matched
 ```
+
+An installation with no override inherits the shared app tools. A stored override, including an empty array, takes precedence. The migration retains fallback for historical default `[]` or `null` values and preserves existing non-empty registrations as overrides. Historical empty values cannot reveal whether they were deliberate; resubmit `{"tools": []}` to explicitly clear them after upgrading. Downgrading removes the override marker, so explicit empty overrides need to be resubmitted after a later upgrade.
+
+Installation responses include `tools_override`: `false` means inherit the shared defaults, and `true` means use only the installation's `tools`, even when empty. The dashboard shows this effective set. AI execution checks both the tools advertised for its request and the current effective set, so cleared or replaced tools cannot execute from stale model responses.
+
+When a bare `/command` matches multiple enabled installations, the bot performs no app action and replies with choices such as `@work /command` and `@personal /command`. Use the installation handle to select one. Ordinary message-event subscriptions still fan out to all subscribed installations.
 
 ### WebSocket (Per-Installation)
 
@@ -697,7 +703,7 @@ PUT /api/admin/config/registry
 | POST | `/bot/v1/message/send` | `message:write` | Send message |
 | GET | `/bot/v1/contact` | `contact:read` | List contacts |
 | GET | `/bot/v1/info` | `bot:read` | Get bot info |
-| PUT | `/bot/v1/app/tools` | `tools:write` | Update app-level tools dynamically |
+| PUT | `/bot/v1/app/tools` | `tools:write` | Update this installation's tools dynamically |
 | PUT | `/bot/v1/installation/tools` | `tools:write` | Update per-installation tools |
 | GET | `/bot/v1/ws` | - | WebSocket (per-installation) |
 | GET | `/bot/v1/app/ws` | - | WebSocket (per-app, all installations) |

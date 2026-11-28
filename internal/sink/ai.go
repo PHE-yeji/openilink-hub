@@ -291,7 +291,13 @@ func (s *AI) reply(d Delivery) {
 		// Execute each tool call
 		var toolResults []ai.ToolCallResult
 		for _, tc := range result.ToolCalls {
-			toolResult := s.executeToolCall(ctx, d, tc, span)
+			toolResult := ai.ToolCallResult{ID: tc.ID, Name: tc.Name, Content: "tool was not advertised for this request"}
+			for _, tool := range tools {
+				if tool.Function.Name == tc.Name {
+					toolResult = s.executeToolCall(ctx, d, tc, span)
+					break
+				}
+			}
 			toolResults = append(toolResults, toolResult)
 		}
 
@@ -433,7 +439,7 @@ func (s *AI) collectTools(botID string) []ai.Tool {
 			continue
 		}
 		var appTools []store.AppTool
-		json.Unmarshal(app.Tools, &appTools)
+		json.Unmarshal(inst.EffectiveTools(app), &appTools)
 		for _, t := range appTools {
 			if t.Name == "" {
 				continue
@@ -553,6 +559,26 @@ func (s *AI) executeToolCall(ctx context.Context, d Delivery, tc ai.ToolCallRequ
 
 	if span != nil {
 		span.SetAttr("app.name", installation.AppName)
+	}
+	// Re-read the current definition: tools may have been cleared or replaced
+	// while the model response was in flight.
+	app, err := s.Store.GetApp(installation.AppID)
+	var effectiveTools []store.AppTool
+	allowed := false
+	if err == nil && app != nil && json.Unmarshal(installation.EffectiveTools(app), &effectiveTools) == nil {
+		for _, tool := range effectiveTools {
+			if tool.Name != "" && tool.Name == toolName {
+				allowed = true
+				break
+			}
+		}
+	}
+	if !allowed {
+		errMsg := fmt.Sprintf("tool %q is not available for this installation", toolName)
+		if span != nil {
+			span.EndWithError(errMsg)
+		}
+		return ai.ToolCallResult{ID: tc.ID, Name: tc.Name, Content: errMsg}
 	}
 
 	// Build event (same format as command events).

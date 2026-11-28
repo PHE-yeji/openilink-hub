@@ -345,6 +345,7 @@ func (s *Store) UpdateInstallationTools(id string, tools json.RawMessage) error 
 	defer s.mu.Unlock()
 	if inst, ok := s.installations[id]; ok {
 		inst.Tools = tools
+		inst.ToolsOverride = true
 	}
 	return nil
 }
