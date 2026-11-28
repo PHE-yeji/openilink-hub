@@ -48,6 +48,16 @@ jobs:
       - name: Verify PowerShell entry points on Windows PowerShell 5.1
         shell: powershell
         run: ./scripts/windows/test.ps1 -ExePath "$env:RUNNER_TEMP\windows-package\oih.exe"
+      - name: Verify actual console control-event shutdown
+        shell: pwsh
+        run: |
+          $env:OIH_CONSOLE_TEST_EXE = "$env:RUNNER_TEMP\windows-package\oih.exe"
+          go test . -run '^TestWindowsConsoleShutdown$' -count=1 -timeout=1m -json > windows-console.jsonl
+          if ($LASTEXITCODE -ne 0) { Get-Content windows-console.jsonl; exit $LASTEXITCODE }
+          $events = Get-Content windows-console.jsonl | ConvertFrom-Json
+          if (-not ($events | Where-Object { $_.Action -eq 'pass' -and $_.Test -eq 'TestWindowsConsoleShutdown' })) {
+            throw 'Compiled console control-event shutdown did not PASS.'
+          }
       - name: Verify actual Windows service lifecycle
         shell: pwsh
         run: |
