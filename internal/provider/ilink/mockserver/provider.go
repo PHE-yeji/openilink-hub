@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync"
 
 	"github.com/openilink/openilink-hub/internal/provider"
 	ilink "github.com/openilink/openilink-sdk-go"
@@ -17,9 +18,10 @@ func init() {
 
 // Provider wraps Engine and implements provider.Provider and provider.Binder.
 type Provider struct {
-	engine *Engine
-	cancel context.CancelFunc
-	opts   provider.StartOptions
+	engine      *Engine
+	cancel      context.CancelFunc
+	lifecycleMu sync.Mutex
+	done        <-chan struct{}
 }
 
 // Compile-time interface checks.
@@ -48,7 +50,6 @@ func (p *Provider) Status() string {
 
 // Start connects the provider and begins polling for inbound messages.
 func (p *Provider) Start(ctx context.Context, opts provider.StartOptions) error {
-	p.opts = opts
 	var creds Credentials
 	if opts.Credentials != nil {
 		json.Unmarshal(opts.Credentials, &creds)
@@ -56,18 +57,33 @@ func (p *Provider) Start(ctx context.Context, opts provider.StartOptions) error 
 	if creds.BotToken == "" {
 		creds.BotToken = "mock-token"
 	}
+	p.lifecycleMu.Lock()
+	if p.done != nil {
+		select {
+		case <-p.done:
+		default:
+			p.lifecycleMu.Unlock()
+			return fmt.Errorf("mock provider is already running")
+		}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	p.cancel, p.done = cancel, done
 	p.engine.SetToken(creds.BotToken)
 	p.engine.SetStatus("connected")
+	p.lifecycleMu.Unlock()
 	if opts.OnStatus != nil {
 		opts.OnStatus("connected")
 	}
 
-	ctx, p.cancel = context.WithCancel(ctx)
-	go p.pollLoop(ctx)
+	go func() {
+		defer close(done)
+		p.pollLoop(ctx, opts)
+	}()
 	return nil
 }
 
-func (p *Provider) pollLoop(ctx context.Context) {
+func (p *Provider) pollLoop(ctx context.Context, opts provider.StartOptions) {
 	buf := ""
 	for {
 		result, err := p.engine.GetUpdates(ctx, buf)
@@ -75,32 +91,43 @@ func (p *Provider) pollLoop(ctx context.Context) {
 			p.engine.mu.Lock()
 			expired := p.engine.status == "session_expired"
 			p.engine.mu.Unlock()
-			if expired && p.opts.OnStatus != nil {
-				p.opts.OnStatus("session_expired")
+			if expired && opts.OnStatus != nil {
+				opts.OnStatus("session_expired")
 			}
 			return
 		}
 		if result.SyncBuf != "" {
 			buf = result.SyncBuf
-			if p.opts.OnSyncUpdate != nil {
+			if opts.OnSyncUpdate != nil {
 				data, _ := json.Marshal(map[string]string{"sync_buf": buf})
-				p.opts.OnSyncUpdate(data)
+				opts.OnSyncUpdate(data)
 			}
 		}
 		for _, msg := range result.Messages {
-			if p.opts.OnMessage != nil {
-				p.opts.OnMessage(convertWeixinToInbound(msg))
+			if opts.OnMessage != nil {
+				opts.OnMessage(convertWeixinToInbound(msg))
 			}
 		}
 	}
 }
 
-// Stop disconnects the provider.
+// Stop cancels polling and joins all callbacks before returning.
 func (p *Provider) Stop() {
-	if p.cancel != nil {
-		p.cancel()
+	p.lifecycleMu.Lock()
+	cancel, done := p.cancel, p.done
+	p.lifecycleMu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
-	p.engine.SetStatus("disconnected")
+	if done != nil {
+		<-done
+	}
+	p.lifecycleMu.Lock()
+	// A completed run may have been replaced while this caller was waiting.
+	if p.done == done {
+		p.engine.SetStatus("disconnected")
+	}
+	p.lifecycleMu.Unlock()
 }
 
 // Send sends an outbound message via the engine.

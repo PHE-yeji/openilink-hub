@@ -23,17 +23,21 @@ const maxConcurrentDownloads = 5
 
 // Manager manages all active bot instances.
 type Manager struct {
-	mu        sync.RWMutex
-	instances map[string]*Instance
-	store     store.Store
-	hub       *relay.Hub
-	aiSink    *sink.AI            // AI sink (bot-level)
-	storage   storage.Store       // optional, for media files
-	baseURL   string              // Hub origin for proxy URLs
-	dlSem     chan struct{}        // semaphore for concurrent media downloads
-	appDisp   *appdelivery.Dispatcher // app event delivery
-	appWSHub  *appdelivery.WSHub      // app WebSocket connections
-	pushHub   *push.Hub               // browser push WebSocket
+	lifecycle      sync.Mutex // never held by provider callbacks or map readers
+	mu             sync.RWMutex
+	instances      map[string]*Instance
+	store          store.Store
+	hub            *relay.Hub
+	aiSink         *sink.AI                // AI sink (bot-level)
+	storage        storage.Store           // optional, for media files
+	baseURL        string                  // Hub origin for proxy URLs
+	dlSem          chan struct{}           // semaphore for concurrent media downloads
+	appDisp        *appdelivery.Dispatcher // app event delivery
+	appWSHub       *appdelivery.WSHub      // app WebSocket connections
+	pushHub        *push.Hub               // browser push WebSocket
+	stopping       bool
+	background     sync.WaitGroup
+	reminderCancel context.CancelFunc
 }
 
 func NewManager(s store.Store, hub *relay.Hub, aiSink *sink.AI, st storage.Store, baseURL string) *Manager {
@@ -82,14 +86,28 @@ func (m *Manager) StartAll(ctx context.Context) {
 	slog.Info("started all bots", "count", len(bots))
 
 	// Start background reminder checker
-	go m.reminderLoop(ctx)
+	m.lifecycle.Lock()
+	if !m.stopping && m.reminderCancel == nil {
+		reminderCtx, cancel := context.WithCancel(ctx)
+		m.reminderCancel = cancel
+		m.background.Add(1)
+		go func() { defer m.background.Done(); m.reminderLoop(reminderCtx) }()
+	}
+	m.lifecycle.Unlock()
 }
 
 func (m *Manager) StartBot(ctx context.Context, bot *store.Bot) error {
+	m.lifecycle.Lock()
+	defer m.lifecycle.Unlock()
+	if m.stopping {
+		return fmt.Errorf("bot manager is stopping")
+	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if old, ok := m.instances[bot.ID]; ok {
-		old.Stop()
+	old := m.instances[bot.ID]
+	delete(m.instances, bot.ID)
+	m.mu.Unlock()
+	if old != nil {
+		m.stopInstance(old)
 	}
 
 	factory, ok := provider.Get(bot.Provider)
@@ -99,48 +117,78 @@ func (m *Manager) StartBot(ctx context.Context, bot *store.Bot) error {
 	}
 
 	p := factory()
-	inst := NewInstance(bot.ID, p)
+	inst := newInstance(ctx, bot.ID, p)
 	inst.UserID = bot.UserID
 	inst.AIEnabled = bot.AIEnabled
 	inst.AIModel = bot.AIModel
 
-	err := p.Start(ctx, provider.StartOptions{
+	err := p.Start(inst.context(), provider.StartOptions{
 		Credentials: bot.Credentials,
 		SyncState:   bot.SyncState,
 		OnMessage: func(msg provider.InboundMessage) {
 			m.onInbound(inst, msg)
 		},
 		OnStatus: func(status string) {
+			if !inst.beginWork() {
+				return
+			}
+			defer inst.work.Done()
 			if err := m.store.UpdateBotStatus(bot.ID, status); err != nil {
 				slog.Error("update bot status failed", "bot", bot.ID, "status", status, "err", err)
 			}
 			m.onStatusChange(inst, status)
 		},
 		OnSyncUpdate: func(state json.RawMessage) {
+			if !inst.beginWork() {
+				return
+			}
+			defer inst.work.Done()
 			if err := m.store.UpdateBotSyncState(bot.ID, state); err != nil {
 				slog.Error("update sync state failed", "bot", bot.ID, "err", err)
 			}
 		},
 	})
 	if err != nil {
+		inst.Stop()
 		return err
 	}
 
+	m.mu.Lock()
 	m.instances[bot.ID] = inst
+	m.mu.Unlock()
 	slog.Info("bot started", "bot", bot.ID, "provider", bot.Provider)
 
 	// Recover any messages that were stored but not fully processed (e.g. crash).
-	go m.recoverUnprocessed(inst)
+	inst.goWork(func() { m.recoverUnprocessed(inst) })
 
 	return nil
 }
 
 func (m *Manager) StopBot(botDBID string) {
+	m.lifecycle.Lock()
+	defer m.lifecycle.Unlock()
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if inst, ok := m.instances[botDBID]; ok {
-		inst.Stop()
-		delete(m.instances, botDBID)
+	inst := m.instances[botDBID]
+	delete(m.instances, botDBID)
+	m.mu.Unlock()
+	if inst != nil {
+		m.stopInstance(inst)
+	}
+}
+
+func (m *Manager) stopInstance(inst *Instance) {
+	inst.Stop()
+	status := inst.Provider.Status()
+	if status == "" || status == "connected" {
+		status = "disconnected"
+	}
+	// Callback admission is closed before joining the provider. Persist its
+	// final status synchronously so no late callback can use a closing store.
+	if err := m.store.UpdateBotStatus(inst.DBID, status); err != nil {
+		slog.Warn("persist stopped bot status", "bot", inst.DBID, "err", err)
+	}
+	if m.hub != nil {
+		m.onStatusChange(inst, status)
 	}
 }
 
@@ -162,12 +210,23 @@ func (m *Manager) SetBotAIModel(botDBID, model string) {
 }
 
 func (m *Manager) StopAll() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, inst := range m.instances {
-		inst.Stop()
+	m.lifecycle.Lock()
+	defer m.lifecycle.Unlock()
+	m.stopping = true
+	if m.reminderCancel != nil {
+		m.reminderCancel()
 	}
+	m.mu.Lock()
+	instances := m.instances
 	m.instances = make(map[string]*Instance)
+	m.mu.Unlock()
+	for _, inst := range instances {
+		m.stopInstance(inst)
+	}
+	m.background.Wait()
+	if m.appDisp != nil {
+		m.appDisp.Close()
+	}
 }
 
 // reminderLoop periodically checks for bots that need inactivity reminders.
@@ -201,7 +260,7 @@ func (m *Manager) checkReminders() {
 		text := fmt.Sprintf("[系统提醒] 您的 Bot 已超过 %d 小时未收到消息，距离会话过期还有约 %d 小时。请在微信里回复任意消息以刷新 24 小时窗口。", hours, remaining)
 
 		token := m.store.GetLatestContextToken(bot.ID)
-		_, err := inst.Send(context.Background(), provider.OutboundMessage{
+		_, err := inst.Send(inst.context(), provider.OutboundMessage{
 			Text:         text,
 			ContextToken: token,
 		})
@@ -250,7 +309,7 @@ func (m *Manager) RetryMediaDownload(msgID int64) error {
 
 	slog.Info("media retry start", "msgID", msgID)
 
-	go func() {
+	if !inst.goWork(func() {
 		defer func() {
 			if r := recover(); r != nil {
 				slog.Error("media retry panic", "msgID", msgID, "err", r)
@@ -277,7 +336,9 @@ func (m *Manager) RetryMediaDownload(msgID int64) error {
 		keysJSON, _ := json.Marshal(keys)
 		m.store.UpdateMediaStatusByID(msgID, status, keysJSON)
 		slog.Info("media retry done", "msgID", msgID, "status", status)
-	}()
+	}) {
+		return fmt.Errorf("bot is stopping")
+	}
 	return nil
 }
 
@@ -297,6 +358,10 @@ func (m *Manager) onStatusChange(inst *Instance, status string) {
 // Duplicate messages (same message_id seen again) only upsert the DB row and
 // push the update via WebSocket — they do NOT re-trigger sink/app delivery.
 func (m *Manager) onInbound(inst *Instance, msg provider.InboundMessage) {
+	if !inst.beginWork() {
+		return
+	}
+	defer inst.work.Done()
 	defer func() {
 		if r := recover(); r != nil {
 			slog.Error("onInbound panic", "bot", inst.DBID, "msg", msg.ExternalID, "err", r)
@@ -339,7 +404,7 @@ func (m *Manager) onInbound(inst *Instance, msg provider.InboundMessage) {
 
 	// Phase 1b: Async media download (independent of channels)
 	if parsed.hasMedia && msgID > 0 {
-		go m.downloadMedia(inst, msg, msgID)
+		inst.goWork(func() { m.downloadMedia(inst, msg, msgID) })
 		rootSpan.AddEvent("media_download_started", nil)
 	}
 
@@ -457,7 +522,7 @@ func (m *Manager) buildDBMessage(botDBID string, channelID *string, msg provider
 		ToUserID:     msg.Recipient,
 		CreateTimeMs: &msg.Timestamp,
 		SessionID:    msg.SessionID,
-		GroupID:       msg.GroupID,
+		GroupID:      msg.GroupID,
 		MessageState: msg.MessageState,
 		ItemList:     itemList,
 		ContextToken: msg.ContextToken,
@@ -500,7 +565,7 @@ func (m *Manager) startTyping(inst *Instance, msg provider.InboundMessage) func(
 		return func() {}
 	}
 
-	ctx := context.Background()
+	ctx := inst.context()
 	bcfg, err := inst.Provider.GetConfig(ctx, msg.Sender, msg.ContextToken)
 	if err != nil || bcfg == nil || bcfg.TypingTicket == "" {
 		return func() {}
@@ -511,12 +576,15 @@ func (m *Manager) startTyping(inst *Instance, msg provider.InboundMessage) func(
 
 	// Safety: auto-cancel after 25s in case delivery hangs.
 	timer := time.AfterFunc(25*time.Second, func() {
-		inst.Provider.SendTyping(context.Background(), msg.Sender, ticket, false)
+		if inst.beginWork() {
+			defer inst.work.Done()
+			inst.Provider.SendTyping(inst.context(), msg.Sender, ticket, false)
+		}
 	})
 
 	return func() {
 		timer.Stop()
-		inst.Provider.SendTyping(context.Background(), msg.Sender, ticket, false)
+		inst.Provider.SendTyping(inst.context(), msg.Sender, ticket, false)
 	}
 }
 
@@ -540,12 +608,16 @@ func (m *Manager) recoverUnprocessed(inst *Instance) {
 	slog.Info("recovering unprocessed messages", "bot", inst.DBID, "count", len(msgs))
 
 	for i := range msgs {
+		if inst.context().Err() != nil {
+			return
+		}
 		msg := rebuildInbound(&msgs[i])
 		parsed := m.parseMessage(msg)
 
 		// Retry media download if it was still pending
 		if msgs[i].MediaStatus == "downloading" && parsed.hasMedia {
-			go m.downloadMedia(inst, msg, msgs[i].ID)
+			messageID := msgs[i].ID
+			inst.goWork(func() { m.downloadMedia(inst, msg, messageID) })
 		}
 
 		tracer := store.NewTracer(m.store, inst.DBID)
@@ -647,13 +719,13 @@ func (m *Manager) downloadMedia(inst *Instance, msg provider.InboundMessage, msg
 	slog.Info("media download done", "bot", inst.DBID, "msg", msg.ExternalID, "status", status)
 }
 
-
 // deliverToAI runs the AI sink at bot level, independent of channel matching.
 func (m *Manager) deliverToAI(inst *Instance, msg provider.InboundMessage, p parsedMessage, msgID int64, tracer *store.Tracer, rootSpan *store.SpanBuilder) {
 	if m.aiSink == nil || !inst.AIEnabled {
 		return
 	}
 	d := sink.Delivery{
+		Context:   inst.context(),
 		BotDBID:   inst.DBID,
 		Provider:  inst.Provider,
 		Message:   msg,
@@ -677,7 +749,7 @@ func (m *Manager) deliverToAI(inst *Instance, msg provider.InboundMessage, p par
 //   - With storage (S3/FS): download → store → set URL to storage
 //   - Without storage: set URL to Hub CDN proxy endpoint
 func (m *Manager) processMedia(inst *Instance, msg *provider.InboundMessage) map[int]string {
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(inst.context(), 60*time.Second)
 	defer cancel()
 	silkKeys := map[int]string{} // index → raw SILK storage key
 	for i := range msg.Items {
@@ -810,7 +882,6 @@ func mediaContentType(itemType string) string {
 		return "application/octet-stream"
 	}
 }
-
 
 func convertRelayItem(item provider.MessageItem) relay.MessageItem {
 	ri := relay.MessageItem{

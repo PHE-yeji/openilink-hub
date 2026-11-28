@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
-	ilink "github.com/openilink/openilink-sdk-go"
 	"github.com/openilink/openilink-hub/internal/provider"
+	ilink "github.com/openilink/openilink-sdk-go"
 	"github.com/youthlin/silk"
 )
 
@@ -37,11 +37,13 @@ type syncState struct {
 }
 
 type Provider struct {
-	client *ilink.Client
-	creds  Credentials
-	cancel context.CancelFunc
-	status atomic.Value
-	mu     sync.Mutex
+	client      *ilink.Client
+	creds       Credentials
+	cancel      context.CancelFunc
+	status      atomic.Value
+	mu          sync.Mutex
+	lifecycleMu sync.Mutex
+	done        <-chan struct{}
 }
 
 func (p *Provider) Name() string { return "ilink" }
@@ -59,7 +61,6 @@ func (p *Provider) Start(ctx context.Context, opts provider.StartOptions) error 
 	if err := json.Unmarshal(opts.Credentials, &creds); err != nil {
 		return err
 	}
-	p.creds = creds
 
 	clientOpts := []ilink.Option{
 		ilink.WithSILKDecoder(decodeSILK),
@@ -67,24 +68,39 @@ func (p *Provider) Start(ctx context.Context, opts provider.StartOptions) error 
 	if creds.BaseURL != "" {
 		clientOpts = append(clientOpts, ilink.WithBaseURL(creds.BaseURL))
 	}
-	p.client = ilink.NewClient(creds.BotToken, clientOpts...)
+	client := ilink.NewClient(creds.BotToken, clientOpts...)
 
 	var ss syncState
 	if opts.SyncState != nil {
 		json.Unmarshal(opts.SyncState, &ss)
 	}
 
-	ctx, p.cancel = context.WithCancel(ctx)
+	p.lifecycleMu.Lock()
+	if p.done != nil {
+		select {
+		case <-p.done:
+		default:
+			p.lifecycleMu.Unlock()
+			return fmt.Errorf("ilink provider is already running")
+		}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	p.creds, p.client, p.cancel, p.done = creds, client, cancel, done
 	p.status.Store("connected")
+	p.lifecycleMu.Unlock()
 	if opts.OnStatus != nil {
 		opts.OnStatus("connected")
 	}
 
 	go func() {
+		// Closing after the final status callback makes Stop a join boundary
+		// for every monitor callback, including database writes at disconnect.
+		defer close(done)
 		// Cache last raw response body for attaching to inbound messages
 		var lastRawBody []byte
 
-		err := p.client.Monitor(ctx, func(msg ilink.WeixinMessage) {
+		err := client.Monitor(ctx, func(msg ilink.WeixinMessage) {
 			if opts.OnMessage != nil {
 				im := convertInbound(msg)
 				// Attach raw HTTP response body (contains all messages from this poll)
@@ -138,8 +154,14 @@ func (p *Provider) Start(ctx context.Context, opts provider.StartOptions) error 
 }
 
 func (p *Provider) Stop() {
-	if p.cancel != nil {
-		p.cancel()
+	p.lifecycleMu.Lock()
+	cancel, done := p.cancel, p.done
+	p.lifecycleMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
 	}
 }
 
