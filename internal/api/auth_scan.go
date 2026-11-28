@@ -137,6 +137,8 @@ func (s *Server) completeScanLogin(result *provider.BindPollResult, sendEvent fu
 				return
 			}
 			existing.Credentials = result.Credentials
+			// UpdateBotCredentials resets the persisted cursor; reset this snapshot too.
+			existing.SyncState = nil
 			existing.Status = "connected"
 			bot = existing
 		}
@@ -154,6 +156,7 @@ func (s *Server) completeScanLogin(result *provider.BindPollResult, sendEvent fu
 				return
 			}
 			sibling.Credentials = result.Credentials
+			sibling.SyncState = nil
 			sibling.ProviderID = creds.BotID
 			sibling.Status = "connected"
 			bot = sibling
@@ -207,7 +210,14 @@ func (s *Server) completeScanLogin(result *provider.BindPollResult, sendEvent fu
 		}
 	}
 
-	s.BotManager.StartBot(context.Background(), bot)
+	if err := s.BotManager.StartBot(context.Background(), bot); err != nil {
+		slog.Error("start scan-login bot failed", "bot", bot.ID, "err", err)
+		if statusErr := s.Store.UpdateBotStatus(bot.ID, "error"); statusErr != nil {
+			slog.Error("persist failed bot status", "bot", bot.ID, "err", statusErr)
+		}
+		sendEvent("error", `{"message":"start bot failed"}`)
+		return
+	}
 
 	// Login: create session — send token via WS (can't set cookie on WS)
 	sessionToken, _ := auth.CreateSession(s.Store, user.ID)

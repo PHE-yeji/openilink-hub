@@ -45,6 +45,10 @@ jobs:
       - name: Build native EXE from checked-in dependencies
         shell: powershell
         run: ./scripts/windows/build.ps1 -OutputPath "$env:RUNNER_TEMP\windows-package\oih.exe"
+      - name: Verify installation tools and multiple-install actions
+        working-directory: web
+        shell: pwsh
+        run: pnpm test --run src/pages/installation-detail.test.tsx src/pages/bot-detail.test.tsx --pool=threads --maxWorkers=1
       - name: Verify PowerShell entry points on Windows PowerShell 5.1
         shell: powershell
         run: ./scripts/windows/test.ps1 -ExePath "$env:RUNNER_TEMP\windows-package\oih.exe"

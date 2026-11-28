@@ -5,6 +5,13 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BotDetailPage } from "./bot-detail";
 
+const appFixtures = vi.hoisted(() => ({
+  installations: [] as any[],
+  builtins: [] as any[],
+  listed: [] as any[],
+  marketplace: [] as any[],
+}));
+
 const navigateMock = vi.fn();
 const confirmMock = vi.fn();
 const deleteBotMock = vi.fn();
@@ -39,7 +46,7 @@ vi.mock("@/hooks/use-bots", () => ({
     },
     isLoading: false,
   }),
-  useBotApps: () => ({ data: [] }),
+  useBotApps: () => ({ data: appFixtures.installations }),
   useDeleteBot: () => ({
     mutate: (
       id: string,
@@ -61,13 +68,13 @@ vi.mock("@/hooks/use-bots", () => ({
 }));
 
 vi.mock("@/hooks/use-apps", () => ({
-  useApps: () => ({ data: [] }),
+  useApps: () => ({ data: appFixtures.listed }),
   useAvailableModels: () => ({ data: [] }),
 }));
 
 vi.mock("@/hooks/use-marketplace", () => ({
-  useBuiltinApps: () => ({ data: [] }),
-  useMarketplaceApps: () => ({ data: [] }),
+  useBuiltinApps: () => ({ data: appFixtures.builtins }),
+  useMarketplaceApps: () => ({ data: appFixtures.marketplace }),
   useSyncMarketplaceApp: () => ({ mutate: vi.fn() }),
 }));
 
@@ -94,6 +101,10 @@ describe("BotDetailPage", () => {
 
   beforeEach(() => {
     (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+    appFixtures.installations = [];
+    appFixtures.builtins = [];
+    appFixtures.listed = [];
+    appFixtures.marketplace = [];
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
@@ -130,6 +141,27 @@ describe("BotDetailPage", () => {
       deleteButton?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
   }
+
+  it.each(["builtins", "listed"] as const)("allows another installation of an installed %s app", async (catalog) => {
+    appFixtures.installations = [{ id: "inst-existing", app_id: "app-openclaw", app_name: "OpenClaw", app_slug: "openclaw", handle: "work", enabled: true }];
+    appFixtures[catalog] = [{ id: "app-openclaw", slug: "openclaw", name: "OpenClaw", description: "Assistant" }];
+    await renderPage();
+    const button = Array.from(container.querySelectorAll("button")).find((item) => item.textContent?.includes("安装另一个"));
+    expect(button).toBeDefined();
+    await act(async () => { button!.click(); });
+    expect(navigateMock).toHaveBeenCalledWith("/dashboard/accounts/bot-1/install/app-openclaw");
+    expect(container.querySelector('a[href="/dashboard/accounts/bot-1/apps/inst-existing"]')).not.toBeNull();
+    expect(container.textContent).toContain("@work");
+  });
+
+  it("keeps the first-install action available", async () => {
+    appFixtures.builtins = [{ id: "app-openclaw", slug: "openclaw", name: "OpenClaw" }];
+    await renderPage();
+    const button = Array.from(container.querySelectorAll("button")).find((item) => item.textContent?.trim() === "安装");
+    expect(button).toBeDefined();
+    await act(async () => { button!.click(); });
+    expect(navigateMock).toHaveBeenCalledWith("/dashboard/accounts/bot-1/install/app-openclaw");
+  });
 
   it("shows the expiry reminder controls instead of misleading auto-renew wording", async () => {
     await renderPage();
