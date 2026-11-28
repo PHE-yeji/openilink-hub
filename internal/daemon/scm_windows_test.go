@@ -68,9 +68,14 @@ func TestWindowsSCMRoundtrip(t *testing.T) {
 	if err := os.WriteFile(exe, contents, 0700); err != nil {
 		t.Fatal(err)
 	}
+	expected, err := canonicalWindowsInstallConfig(installConfig{ExecPath: exe, DataDir: dataDir, Listen: "127.0.0.1:0"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := installWindows(installConfig{ExecPath: exe, DataDir: dataDir, Listen: "127.0.0.1:0"}); err != nil {
 		t.Fatal(err)
 	}
+	started := false
 	// Register cleanup immediately. Fallback handles only the registration we
 	// just created; it does not resolve collisions or invoke elevated helpers.
 	t.Cleanup(func() {
@@ -105,7 +110,7 @@ func TestWindowsSCMRoundtrip(t *testing.T) {
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
-		if _, err := os.Stat(filepath.Join(dataDir, "openilink.db")); err != nil {
+		if _, err := os.Stat(filepath.Join(dataDir, "openilink.db")); started && err != nil {
 			t.Errorf("uninstall failed to preserve database: %v", err)
 		}
 	})
@@ -143,7 +148,7 @@ func TestWindowsSCMRoundtrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	args, err := windows.DecomposeCommandLine(cfg.BinaryPathName)
-	if err != nil || len(args) != 7 || args[0] != exe || args[2] != dataDir || args[6] != filepath.Join(dataDir, "openilink.db") {
+	if err != nil || len(args) != 11 || args[0] != expected.ExecPath || args[2] != expected.DataDir || args[6] != filepath.Join(expected.DataDir, "openilink.db") {
 		t.Fatalf("SCM lost pinned Unicode paths: %#v, %v", args, err)
 	}
 	if !strings.EqualFold(cfg.ServiceStartName, serviceAccount) {
@@ -155,6 +160,7 @@ func TestWindowsSCMRoundtrip(t *testing.T) {
 	if err := waitServiceState(s.Query, svc.Running, 30*time.Second); err != nil {
 		t.Fatal(err)
 	}
+	started = true
 	if _, err := s.Control(svc.Interrogate); err != nil {
 		t.Fatal(err)
 	}
@@ -169,6 +175,9 @@ func TestWindowsSCMRoundtrip(t *testing.T) {
 	}
 	logPath := filepath.Join(dataDir, "service.log")
 	firstLog := stoppedServiceLog(t, logPath, 1)
+	if !bytes.Contains(firstLog, []byte("storage connected (fs)")) {
+		t.Fatal("service did not enable the console-compatible local media store")
+	}
 	if err := s.Start(); err != nil {
 		t.Fatal(err)
 	}

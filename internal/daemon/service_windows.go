@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -29,11 +31,24 @@ func windowsServiceConfig(cfg installConfig) (mgr.Config, []string, error) {
 	if err != nil {
 		return mgr.Config{}, nil, err
 	}
+	_, port, _ := net.SplitHostPort(cfg.Listen)
+	origin := os.Getenv("RP_ORIGIN")
+	if origin == "" {
+		origin = "http://localhost:" + port
+	}
+	parsed, err := url.Parse(origin)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || (parsed.Path != "" && parsed.Path != "/") {
+		return mgr.Config{}, nil, errors.New("RP_ORIGIN must be an absolute HTTP(S) origin")
+	}
+	rpid := os.Getenv("RP_ID")
+	if rpid == "" {
+		rpid = parsed.Hostname()
+	}
 	return mgr.Config{
 		DisplayName: "OpeniLink Hub", Description: serviceDescription,
 		StartType: mgr.StartManual, ErrorControl: mgr.ErrorNormal,
 		ServiceStartName: serviceAccount, SidType: windows.SERVICE_SID_TYPE_UNRESTRICTED,
-	}, []string{"service", cfg.DataDir, "-listen", cfg.Listen, "-db", filepath.Join(cfg.DataDir, "openilink.db")}, nil
+	}, []string{"service", cfg.DataDir, "-listen", cfg.Listen, "-db", filepath.Join(cfg.DataDir, "openilink.db"), "-origin", origin, "-rpid", rpid}, nil
 }
 
 // connectSCM requests only rights needed by this operation. In particular,
@@ -167,7 +182,7 @@ func uninstallWindows() error {
 	if exeErr != nil {
 		return exeErr
 	}
-	if err != nil || len(args) != 7 || !strings.EqualFold(args[0], exe) || args[1] != "service" || !filepath.IsAbs(args[2]) || c.Description != serviceDescription || !strings.EqualFold(c.ServiceStartName, serviceAccount) {
+	if err != nil || (len(args) != 7 && len(args) != 11) || !strings.EqualFold(args[0], exe) || args[1] != "service" || !filepath.IsAbs(args[2]) || c.Description != serviceDescription || !strings.EqualFold(c.ServiceStartName, serviceAccount) {
 		return errors.New("refusing to remove an unrecognized service or one installed from another executable path; inspect it in Services")
 	}
 	deadline := time.Now().Add(45 * time.Second)
@@ -290,15 +305,12 @@ func RunService(dataDir string, run func(context.Context) error) (result error) 
 		return fmt.Errorf("set service crash output: %w", err)
 	}
 	defer debug.SetCrashOutput(nil, debug.CrashOptions{})
-	if err := os.Setenv("OIH_DATA_DIR", dataDir); err != nil {
+	if err := prepareWindowsServiceEnvironment(dataDir); err != nil {
+		slog.Error("service configuration failed", "err", err)
 		return err
 	}
 	if err := os.Chdir(dataDir); err != nil {
 		return fmt.Errorf("set service working directory: %w", err)
-	}
-	if err := LoadWindowsSecret(dataDir); err != nil {
-		slog.Error("service configuration failed", "err", err)
-		return err
 	}
 	slog.Info("service starting", "data", dataDir)
 	h := &serviceHandler{run: run}
@@ -310,4 +322,18 @@ func RunService(dataDir string, run func(context.Context) error) (result error) 
 		slog.Info("service stopped cleanly")
 	}
 	return result
+}
+
+func prepareWindowsServiceEnvironment(dataDir string) error {
+	if err := os.Setenv("OIH_DATA_DIR", dataDir); err != nil {
+		return err
+	}
+	// Match the console launcher's local media default. An explicitly configured
+	// storage path or S3 endpoint retains the normal application's precedence.
+	if os.Getenv("STORAGE_PATH") == "" {
+		if err := os.Setenv("STORAGE_PATH", filepath.Join(dataDir, "media")); err != nil {
+			return err
+		}
+	}
+	return LoadWindowsSecret(dataDir)
 }

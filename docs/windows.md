@@ -43,6 +43,8 @@ The console launcher and Windows SCM service share the same secret contract: `<D
 
 Use the same explicit data directory and database when switching between console and service operation, stop one before starting the other, and retain the same `config.env`. A service running as another account needs access granted deliberately; the launcher does not edit accounts or install services. Service installation and lifecycle are handled by the EXE, separately from these scripts. Do not run the console launcher against a live service's database.
 
+The native service enables `<DataDir>\media` as local storage by default, matching the launcher. An explicitly configured service `STORAGE_PATH` or S3 endpoint retains normal application precedence. Installation pins the WebAuthn origin/RP ID into the service arguments: by default `http://localhost:<listen port>` and `localhost`; explicit `RP_ORIGIN` and `RP_ID` in the installing process override them. This keeps custom service ports consistent across SCM restarts.
+
 ## Build from source
 
 Install these prerequisites yourself and put them on the current shell's PATH:

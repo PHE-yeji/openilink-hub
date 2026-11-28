@@ -18,7 +18,32 @@ import (
 	"golang.org/x/sys/windows/svc/mgr"
 )
 
+func TestWindowsServicePreparesLocalMedia(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "config.env"), []byte("SECRET="+strings.Repeat("ab", 32)+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OIH_DATA_DIR", "")
+	t.Setenv("STORAGE_PATH", "")
+	t.Setenv("SECRET", "")
+	if err := prepareWindowsServiceEnvironment(dir); err != nil {
+		t.Fatal(err)
+	}
+	if got := os.Getenv("STORAGE_PATH"); got != filepath.Join(dir, "media") {
+		t.Fatalf("service media path=%q; console media would be inaccessible", got)
+	}
+	t.Setenv("STORAGE_PATH", filepath.Join(dir, "custom media"))
+	if err := prepareWindowsServiceEnvironment(dir); err != nil {
+		t.Fatal(err)
+	}
+	if got := os.Getenv("STORAGE_PATH"); got != filepath.Join(dir, "custom media") {
+		t.Fatal("overwrote explicit service media path")
+	}
+}
+
 func TestWindowsServiceArguments(t *testing.T) {
+	t.Setenv("RP_ORIGIN", "")
+	t.Setenv("RP_ID", "")
 	root := t.TempDir()
 	execDir := filepath.Join(root, "应用 程序")
 	if err := os.MkdirAll(execDir, 0700); err != nil {
@@ -32,7 +57,7 @@ func TestWindowsServiceArguments(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"service", cfg.DataDir, "-listen", "127.0.0.1:9800", "-db", filepath.Join(cfg.DataDir, "openilink.db")}
+	want := []string{"service", cfg.DataDir, "-listen", "127.0.0.1:9800", "-db", filepath.Join(cfg.DataDir, "openilink.db"), "-origin", "http://localhost:9800", "-rpid", "localhost"}
 	if !reflect.DeepEqual(args, want) {
 		t.Fatalf("args = %#v", args)
 	}
@@ -59,6 +84,17 @@ func TestWindowsServiceArguments(t *testing.T) {
 		if _, _, err := windowsServiceConfig(bad); err == nil {
 			t.Fatalf("accepted unsafe config %+v", bad)
 		}
+	}
+	cfg.Listen = "127.0.0.1:9900"
+	_, customArgs, err := windowsServiceConfig(cfg)
+	if err != nil || customArgs[7] != "http://localhost:9900" || customArgs[9] != "localhost" {
+		t.Fatalf("custom service port: %v, %v", customArgs, err)
+	}
+	t.Setenv("RP_ORIGIN", "https://hub.example")
+	t.Setenv("RP_ID", "hub.example")
+	_, customArgs, err = windowsServiceConfig(cfg)
+	if err != nil || customArgs[7] != "https://hub.example" || customArgs[9] != "hub.example" {
+		t.Fatalf("explicit service origin: %v, %v", customArgs, err)
 	}
 }
 
