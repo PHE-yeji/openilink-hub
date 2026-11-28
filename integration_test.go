@@ -36,7 +36,21 @@ import (
 
 // ==================== Test infrastructure ====================
 
-func testDB(t *testing.T) *postgres.DB {
+func testDB(t *testing.T) store.Store {
+	t.Helper()
+	if os.Getenv("TEST_DATABASE_URL") != "" {
+		return testPostgresDB(t)
+	}
+	// Exercise the default deployment without requiring an external database,
+	// including on Windows developer machines and Windows CI runners.
+	db, err := sqlite.Open(filepath.Join(t.TempDir(), "集成 测试.db"))
+	if err != nil {
+		t.Fatalf("open SQLite integration database: %v", err)
+	}
+	return db
+}
+
+func testPostgresDB(t *testing.T) *postgres.DB {
 	t.Helper()
 	dsn := os.Getenv("TEST_DATABASE_URL")
 	configured := dsn != ""
@@ -73,7 +87,7 @@ func TestDatabaseFixturePreservesMigrations(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		opened := false
 		t.Run(fmt.Sprintf("open_%d", i), func(t *testing.T) {
-			db := testDB(t)
+			db := testPostgresDB(t)
 			opened = true
 			defer db.Close()
 			for _, table := range []string{"users", "trace_spans", "system_config"} {
@@ -2170,7 +2184,19 @@ func TestMediaStorageAndProxy(t *testing.T) {
 	if err != nil {
 		t.Skipf("skip: MinIO unavailable: %v", err)
 	}
+	testMediaStorageAndProxy(t, objStore)
+}
 
+func TestLocalMediaStorageAndProxy(t *testing.T) {
+	objStore, err := storage.NewFS(filepath.Join(t.TempDir(), "本地 媒体"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	testMediaStorageAndProxy(t, objStore)
+}
+
+func testMediaStorageAndProxy(t *testing.T, objStore storage.Store) {
+	t.Helper()
 	db := testDB(t)
 	cfg := &config.Config{RPOrigin: "http://localhost", RPID: "localhost", RPName: "Test", Secret: "test"}
 	server := &api.Server{
@@ -2194,7 +2220,10 @@ func TestMediaStorageAndProxy(t *testing.T) {
 
 	// Register and login
 	data, _ := json.Marshal(map[string]string{"username": "mediauser", "password": "password123"})
-	resp, _ := client.Post(ts.URL+"/api/auth/register", "application/json", bytes.NewReader(data))
+	resp, err := client.Post(ts.URL+"/api/auth/register", "application/json", bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
 	resp.Body.Close()
 
 	// Get user ID
@@ -2220,22 +2249,23 @@ func TestMediaStorageAndProxy(t *testing.T) {
 		}},
 	})
 
-	// Message should be saved immediately
-	time.Sleep(50 * time.Millisecond)
-	msgs, _ := db.ListChannelMessages(ch.ID, "u@wx", 10)
-	if len(msgs) == 0 {
-		t.Fatal("no messages found")
+	// Wait for actual persisted media readiness, rather than assuming a timer
+	// is sufficient on either a Windows disk or a loaded CI host.
+	var msgs []store.Message
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var err error
+		msgs, err = db.ListChannelMessages(ch.ID, "u@wx", 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(msgs) > 0 && msgs[0].MediaStatus == "ready" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	earlyStatus := msgs[0].MediaStatus
-	t.Logf("early media_status = %s", earlyStatus)
-
-	// Wait for async download to complete
-	time.Sleep(500 * time.Millisecond)
-	msgs, _ = db.ListChannelMessages(ch.ID, "u@wx", 10)
-
-	status := msgs[0].MediaStatus
-	if status != "ready" {
-		t.Fatalf("media_status = %q, want ready", status)
+	if len(msgs) == 0 || msgs[0].MediaStatus != "ready" {
+		t.Fatalf("media was not persisted as ready: %+v", msgs)
 	}
 
 	var mediaKeys map[string]string

@@ -95,9 +95,15 @@ func Install(listen, dataDir string) error {
 	if err != nil {
 		return fmt.Errorf("absolute executable path: %w", err)
 	}
+	dataDir, err = filepath.Abs(dataDir)
+	if err != nil {
+		return fmt.Errorf("absolute data directory: %w", err)
+	}
 
-	if err := os.MkdirAll(dataDir, 0700); err != nil {
-		return fmt.Errorf("create data directory: %w", err)
+	if runtime.GOOS != "windows" {
+		if err := os.MkdirAll(dataDir, 0700); err != nil {
+			return fmt.Errorf("create data directory: %w", err)
+		}
 	}
 
 	cfg := installConfig{
@@ -111,6 +117,8 @@ func Install(listen, dataDir string) error {
 		return installSystemd(cfg)
 	case "darwin":
 		return installLaunchd(cfg)
+	case "windows":
+		return installWindows(cfg)
 	default:
 		return fmt.Errorf("unsupported platform: %s", runtime.GOOS)
 	}
@@ -216,6 +224,8 @@ func Uninstall() error {
 		return uninstallSystemd()
 	case "darwin":
 		return uninstallLaunchd()
+	case "windows":
+		return uninstallWindows()
 	default:
 		return fmt.Errorf("unsupported platform: %s", runtime.GOOS)
 	}

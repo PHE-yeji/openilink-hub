@@ -51,9 +51,11 @@ docker run -d -p 9800:9800 ghcr.io/openilink/openilink-hub:latest     # GHCR
 > 默认用 SQLite，不用装数据库，不用配任何东西。想用 PostgreSQL？设个 `DATABASE_URL` 就行。
 
 <a id="windows"></a>
-> **Windows 用户**：原生 Windows 不支持，请用以下任一方式：
-> - **Docker（推荐）**：`docker run -d -p 9800:9800 openilink/openilink-hub:latest`
-> - **WSL2**：在 WSL 的 Ubuntu/Debian 里按上面的 Linux 方式跑
+> **Windows amd64 用户**：使用原生 Windows ZIP，解压后在 PowerShell 中运行：
+> `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start.ps1`
+>
+> 打开 `http://localhost:9800`。默认仅监听本机，数据与密钥保存在用户数据目录，更新程序时请保留。
+> 源码构建、数据迁移与服务配置见 [Windows 使用说明](docs/windows.md)。
 
 ---
 

@@ -65,9 +65,45 @@ jobs:
           name: darwin-${{ matrix.goarch }}
           path: "*.tar.gz"
 
-  # --- Build linux + windows + Docker + publish release ---
+  # --- Native Windows distribution ---
+  windows:
+    needs: frontend
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6
+        with:
+          go-version-file: go.mod
+      - uses: pnpm/action-setup@a8198c4bff370c8506180b035930dea56dbd5288 # v5
+        with:
+          version: 10.32.1
+      - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6
+        with:
+          node-version: 22
+      - name: Build and package Windows amd64
+        shell: powershell
+        run: |
+          $env:CC = 'C:\msys64\mingw64\bin\gcc.exe'
+          if (-not (Test-Path -LiteralPath $env:CC)) {
+            $env:CC = (Get-Command gcc -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+          }
+          $env:PATH = (Split-Path -Parent $env:CC) + ';' + $env:PATH
+          $version = 'snapshot'
+          if ($env:GITHUB_REF_TYPE -eq 'tag') { $version = $env:GITHUB_REF_NAME -replace '^v', '' }
+          ./scripts/windows/build.ps1 -OutputPath ./dist/windows/oih.exe -Version $version -Commit ($env:GITHUB_SHA.Substring(0,7)) -BuildDate ([DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'))
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/windows/smoke.ps1 -ExePath ./dist/windows/oih.exe -WorkRoot $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/windows/package.ps1 -ExePath ./dist/windows/oih.exe -OutputPath "./openilink-hub_${version}_windows_amd64.zip"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7
+        with:
+          name: windows-amd64
+          path: "*.zip"
+
+  # --- Build linux + Docker + publish native archives ---
   release:
-    needs: [frontend, darwin]
+    needs: [frontend, darwin, windows]
     runs-on: ubuntu-latest
     env:
       CGO_ENABLED: "1"
@@ -87,6 +123,12 @@ jobs:
           path: darwin-archives/
           merge-multiple: true
 
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          pattern: windows-*
+          path: windows-archives/
+          merge-multiple: true
+
       - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6
         with:
           go-version-file: go.mod
@@ -95,6 +137,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
 
       - name: Login to GHCR
+        if: github.repository == 'openilink/openilink-hub'
         uses: docker/login-action@b45d80f862d83dbcd57f89517bcf500b2ab88fb2 # v4
         with:
           registry: ghcr.io
@@ -103,13 +146,16 @@ jobs:
 
       # Requires DOCKERHUB_USERNAME and DOCKERHUB_TOKEN repository secrets
       - name: Login to Docker Hub
+        if: github.repository == 'openilink/openilink-hub'
         uses: docker/login-action@b45d80f862d83dbcd57f89517bcf500b2ab88fb2 # v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - uses: docker/setup-qemu-action@ce360397dd3f832beb865e1373c09c0e9f86d70a # v4
+        if: github.repository == 'openilink/openilink-hub'
       - uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4
+        if: github.repository == 'openilink/openilink-hub'
 
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@9a127d869fb706213d29cdf8eef3a4ea2b869415 # v7
@@ -117,6 +163,7 @@ jobs:
           version: "~> v2"
           args: >-
             release --skip=validate
+            ${{ github.repository != 'openilink/openilink-hub' && '--skip=docker' || '' }}
             ${{ github.event_name == 'workflow_dispatch' && '--snapshot --clean' || '' }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
