@@ -45,6 +45,21 @@ Use the same explicit data directory and database when switching between console
 
 The native service enables `<DataDir>\media` as local storage by default, matching the launcher. An explicitly configured service `STORAGE_PATH` or S3 endpoint retains normal application precedence. Installation pins the WebAuthn origin/RP ID into the service arguments: by default `http://localhost:<listen port>` and `localhost`; explicit `RP_ORIGIN` and `RP_ID` in the installing process override them. This keeps custom service ports consistent across SCM restarts.
 
+For background operation, stop the foreground instance, keep the program outside its data directory, and open a terminal with service-management rights in the program folder. Set `OIH_DATA_DIR` to the exact data path printed by your console launcher, then:
+
+```powershell
+.\oih.exe install 127.0.0.1:9800
+Start-Service openilink-hub
+Get-Service openilink-hub
+# Optional automatic startup:
+Set-Service openilink-hub -StartupType Automatic
+# Stop and remove registration; data, key and logs are preserved:
+Stop-Service openilink-hub
+.\oih.exe uninstall
+```
+
+The installer never elevates automatically or replaces an existing service. It grants the service SID Modify access only to the data directory and Read access to the saved key. The executable and its parent directories must already permit that service SID to read/execute the program; keep the program files protected from service writes. Runtime output is appended to `<DataDir>\service.log`.
+
 ## Build from source
 
 Install these prerequisites yourself and put them on the current shell's PATH:
