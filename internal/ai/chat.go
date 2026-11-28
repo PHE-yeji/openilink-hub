@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/openilink/openilink-hub/internal/store"
 )
@@ -216,12 +218,36 @@ func BuildMessages(ctx context.Context, cfg store.AIConfig, s store.MessageStore
 		maxHistory = defaultMaxHistory
 	}
 
+	history, err := s.ListChannelMessages(channelID, sender, maxHistory)
+	if err != nil {
+		slog.Warn("load channel AI history failed", "channel", channelID, "err", err)
+	}
+	return buildMessages(ctx, cfg, history, text, currentImages, resolver, time.Now())
+}
+
+// BuildBotMessages loads history by bot and sender, strictly before the already
+// stored current inbound message. The current message is appended exactly once.
+func BuildBotMessages(ctx context.Context, cfg store.AIConfig, s store.MessageStore, botID, sender, text string, currentMessageID int64, currentImages []ImageData, resolver MediaResolver) []Message {
+	maxHistory := cfg.MaxHistory
+	if maxHistory <= 0 {
+		maxHistory = defaultMaxHistory
+	}
+	history, err := s.ListMessagesBySenderBefore(botID, sender, currentMessageID, maxHistory)
+	if err != nil {
+		slog.Warn("load bot AI history failed", "bot", botID, "err", err)
+	}
+	return buildMessages(ctx, cfg, history, text, currentImages, resolver, time.Now())
+}
+
+// Both entry points attach the current request time in UTC, independently of the
+// configured system prompt. Tool continuations reuse this request's context.
+func buildMessages(ctx context.Context, cfg store.AIConfig, history []store.Message, text string, currentImages []ImageData, resolver MediaResolver, now time.Time) []Message {
 	var messages []Message
 	if cfg.SystemPrompt != "" {
 		messages = append(messages, Message{Role: "system", Content: cfg.SystemPrompt})
 	}
+	messages = append(messages, Message{Role: "system", Content: "Current date and time (UTC): " + now.UTC().Format(time.RFC3339)})
 
-	history, _ := s.ListChannelMessages(channelID, sender, maxHistory)
 	for i := len(history) - 1; i >= 0; i-- {
 		m := history[i]
 		if m.Direction == "inbound" {
