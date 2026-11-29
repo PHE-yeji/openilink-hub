@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 
-	ilinkSDK "github.com/openilink/openilink-sdk-go"
 	"github.com/openilink/openilink-hub/internal/provider"
+	ilinkSDK "github.com/openilink/openilink-sdk-go"
 )
 
 // PendingBinds tracks in-flight QR bind sessions.
@@ -18,10 +21,12 @@ var PendingBinds = struct {
 }{M: make(map[string]*bindEntry)}
 
 type bindEntry struct {
-	client *ilinkSDK.Client
-	qrCode string
-	UserID string
-	result *provider.BindPollResult // cached terminal result for reconnecting clients
+	client      *ilinkSDK.Client
+	qrCode      string
+	pollBaseURL string
+	lastStatus  string
+	UserID      string
+	result      *provider.BindPollResult // cached terminal result for reconnecting clients
 }
 
 // StartBind initiates a QR code bind flow.
@@ -50,20 +55,30 @@ func StartBind(ctx context.Context, userID string) (sessionID, qrURL string, err
 func PollBind(ctx context.Context, sessionID string) (*provider.BindPollResult, error) {
 	PendingBinds.Lock()
 	entry, ok := PendingBinds.M[sessionID]
-	// Return cached terminal result for reconnecting clients (under lock).
 	if ok && entry.result != nil {
 		r := entry.result
 		PendingBinds.Unlock()
 		return r, nil
 	}
+	var qrCode, pollBaseURL string
+	if ok {
+		qrCode, pollBaseURL = entry.qrCode, entry.pollBaseURL
+	}
 	PendingBinds.Unlock()
 	if !ok {
 		return nil, fmt.Errorf("session not found")
 	}
-
-	status, err := entry.client.PollQRStatus(ctx, entry.qrCode)
+	status, err := entry.client.PollQRStatus(ctx, qrCode, pollBaseURL)
 	if err != nil {
 		return nil, err
+	}
+	PendingBinds.Lock()
+	changed := status.Status != entry.lastStatus
+	entry.lastStatus = status.Status
+	PendingBinds.Unlock()
+	if changed {
+		// Do not log QR codes, tokens or provider response bodies.
+		slog.Info("ilink QR status", "status", status.Status)
 	}
 
 	switch status.Status {
@@ -71,13 +86,29 @@ func PollBind(ctx context.Context, sessionID string) (*provider.BindPollResult, 
 		return &provider.BindPollResult{Status: "wait"}, nil
 	case "scaned":
 		return &provider.BindPollResult{Status: "scanned"}, nil
+	case "scaned_but_redirect":
+		// The QR service can hand polling to a regional WeChat endpoint.
+		// Keep the QR-fetch client on the original service for future refreshes.
+		u, err := url.Parse("https://" + status.RedirectHost)
+		if err != nil || u.Host == "" || u.Host != status.RedirectHost || u.User != nil ||
+			u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.Port() != "" ||
+			!strings.HasSuffix(strings.ToLower(u.Hostname()), ".weixin.qq.com") {
+			return nil, fmt.Errorf("invalid QR polling redirect host")
+		}
+		PendingBinds.Lock()
+		entry.pollBaseURL = u.String()
+		PendingBinds.Unlock()
+		return &provider.BindPollResult{Status: "scanned"}, nil
 	case "expired":
 		// Refresh QR
 		newQR, err := entry.client.FetchQRCode(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("refresh qr: %w", err)
 		}
+		PendingBinds.Lock()
 		entry.qrCode = newQR.QRCode
+		entry.pollBaseURL = ""
+		PendingBinds.Unlock()
 		return &provider.BindPollResult{Status: "expired", QRURL: newQR.QRCodeImgContent}, nil
 	case "confirmed":
 		if status.ILinkBotID == "" {
